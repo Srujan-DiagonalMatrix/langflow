@@ -1,5 +1,8 @@
 networks:
   dev-langflow:
+  opik-net:
+    external: true
+    name: opik-opik_default
 
 services:
   langflow:
@@ -9,34 +12,49 @@ services:
     image: dev-langflow
     container_name: dev-langflow
     restart: always
+
     ports:
       - "7860:7860"
       - "3000:3000"
+
     environment:
       - PYTHONDONTWRITEBYTECODE=1
       - LANGFLOW_DATABASE_URL=postgresql://langflow:langflow@postgres:5432/langflow
       - LANGFLOW_SUPERUSER=langflow
       - LANGFLOW_SUPERUSER_PASSWORD=langflow
       - LANGFLOW_CONFIG_DIR=/var/lib/langflow
+
+      # -----------------------------
+      # Opik Observability
+      # -----------------------------
+      - OPIK_URL_OVERRIDE=http://opik-opik-frontend-1:5173/api
+      - OPIK_PROJECT_NAME=JAI-DEV
+      - OPIK_WORKSPACE=default
+
     env_file:
       - ../.env
+
     volumes:
       - ../:/app
+
     depends_on:
       - postgres
-    networks:
-      -  dev-langflow
 
+    networks:
+      - dev-langflow
+      - opik-net
 
   postgres:
     container_name: postgres
     image: pgvector/pgvector:pg16
+
     environment:
       POSTGRES_USER: langflow
       POSTGRES_PASSWORD: langflow
       POSTGRES_DB: langflow
+
     ports:
       - "5432:5432"
-    networks:
-      -  dev-langflow
 
+    networks:
+      - dev-langflow
