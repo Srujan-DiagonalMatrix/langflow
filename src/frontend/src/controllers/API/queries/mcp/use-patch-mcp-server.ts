@@ -5,6 +5,11 @@ import { api } from "../../api";
 import { getURL } from "../../helpers/constants";
 import { extractApiErrorMessage } from "../../helpers/extract-api-error-message";
 import { UseRequestProcessor } from "../../services/request-processor";
+import {
+  isNotFoundResponse,
+  McpServerNotFoundError,
+  refreshMcpServerList,
+} from "./mcp-server-not-found-error";
 import type { getMCPServersResponse } from "./use-get-mcp-servers";
 
 interface PatchMCPServerResponse {
@@ -24,19 +29,19 @@ export const usePatchMCPServer: useMutationFunctionType<
     try {
       const payload: Omit<MCPServerType, "name"> = {};
 
-      if (body.url) {
+      if (body.url !== undefined) {
         payload.url = body.url;
       }
-      if (body.command) {
+      if (body.command !== undefined) {
         payload.command = body.command;
       }
-      if (body.args && body.args.length > 0) {
+      if (body.args !== undefined) {
         payload.args = body.args;
       }
-      if (body.env && Object.keys(body.env).length > 0) {
+      if (body.env !== undefined) {
         payload.env = body.env;
       }
-      if (body.headers && Object.keys(body.headers).length > 0) {
+      if (body.headers !== undefined) {
         payload.headers = body.headers;
       }
 
@@ -50,7 +55,7 @@ export const usePatchMCPServer: useMutationFunctionType<
         (oldData: getMCPServersResponse = []) => {
           return oldData.map((server) => {
             return server.name === body.name
-              ? { ...server, toolsCount: null }
+              ? { ...server, toolsCount: null, mode: null, error: undefined }
               : server;
           });
         },
@@ -60,6 +65,10 @@ export const usePatchMCPServer: useMutationFunctionType<
         message: res.data?.message || "MCP Server patched successfully",
       };
     } catch (error: unknown) {
+      if (isNotFoundResponse(error)) {
+        refreshMcpServerList(queryClient);
+        throw new McpServerNotFoundError(body.name);
+      }
       throw new Error(
         extractApiErrorMessage(
           error as Parameters<typeof extractApiErrorMessage>[0],
@@ -71,20 +80,23 @@ export const usePatchMCPServer: useMutationFunctionType<
 
   const mutation: UseMutationResult<
     PatchMCPServerResponse,
-    any,
+    unknown,
     MCPServerType
   > = mutate(["usePatchMCPServer"], patchMCPServer, {
     ...options,
     retry: 0,
 
-    onSuccess: (data, variables, context) => {
+    onSuccess: (data, variables, onMutateResult, context) => {
       queryClient.invalidateQueries({
         queryKey: ["useGetMCPServers"],
       });
       queryClient.invalidateQueries({
-        queryKey: ["useGetMCPServer", data.name],
+        queryKey: ["useGetMCPServerCounts"],
       });
-      options?.onSuccess?.(data, variables, context);
+      queryClient.invalidateQueries({
+        queryKey: ["useGetMCPServer", variables.name],
+      });
+      options?.onSuccess?.(data, variables, onMutateResult, context);
     },
   });
 

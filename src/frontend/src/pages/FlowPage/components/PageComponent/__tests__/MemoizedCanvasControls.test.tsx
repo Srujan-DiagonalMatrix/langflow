@@ -1,9 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-
-const mockSaveFlow: jest.Mock<Promise<void>, unknown[]> = jest.fn(() =>
-  Promise.resolve(),
-);
-const mockSetCurrentFlow = jest.fn();
+import { render, screen } from "@testing-library/react";
 
 const mockCurrentFlow = {
   id: "test-flow-id",
@@ -11,15 +6,15 @@ const mockCurrentFlow = {
   locked: false,
 };
 
-jest.mock("nanoid", () => ({
-  nanoid: () => "test-id",
+const mockAssistantState = { isAssistantProcessing: false };
+
+jest.mock("@/stores/assistantManagerStore", () => ({
+  __esModule: true,
+  default: (selector) => selector(mockAssistantState),
 }));
 
-jest.mock("../../flowSidebarComponent", () => ({
-  useSearchContext: () => ({
-    focusSearch: jest.fn(),
-    isSearchFocused: false,
-  }),
+jest.mock("nanoid", () => ({
+  nanoid: () => "test-id",
 }));
 
 jest.mock("../../flowSidebarComponent/components/sidebarSegmentedNav", () => ({
@@ -49,21 +44,22 @@ jest.mock("@/stores/flowStore", () => ({
   default: jest.fn((selector) => {
     const state = {
       currentFlow: mockCurrentFlow,
-      setCurrentFlow: mockSetCurrentFlow,
+      setCurrentFlow: jest.fn(),
     };
     return selector(state);
   }),
 }));
 
-jest.mock("@/hooks/flows/use-save-flow", () => ({
-  __esModule: true,
-  default: () => mockSaveFlow,
-}));
-
 jest.mock("@/components/core/canvasControlsComponent/CanvasControls", () => ({
   __esModule: true,
-  default: ({ children }) => (
-    <div data-testid="canvas-controls">{children}</div>
+  default: ({ children, effectiveLocked, assistantLocked }) => (
+    <div
+      data-testid="canvas-controls"
+      data-effective-locked={String(Boolean(effectiveLocked))}
+      data-assistant-locked={String(Boolean(assistantLocked))}
+    >
+      {children}
+    </div>
   ),
 }));
 
@@ -84,14 +80,6 @@ jest.mock("@/components/common/genericIconComponent", () => ({
   ),
 }));
 
-jest.mock("@/components/ui/button", () => ({
-  Button: ({ children, onClick, title, className, ...rest }) => (
-    <button onClick={onClick} title={title} className={className} {...rest}>
-      {children}
-    </button>
-  ),
-}));
-
 jest.mock("@/utils/utils", () => ({
   cn: (...args: string[]) => args.filter(Boolean).join(" "),
 }));
@@ -101,102 +89,91 @@ import { MemoizedCanvasControls } from "../MemoizedComponents";
 
 describe("MemoizedCanvasControls", () => {
   const defaultProps = {
-    setIsAddingNote: jest.fn(),
-    shadowBoxWidth: 100,
-    shadowBoxHeight: 100,
     selectedNode: null,
   };
 
   beforeEach(() => {
     jest.clearAllMocks();
     mockCurrentFlow.locked = false;
+    mockAssistantState.isAssistantProcessing = false;
   });
 
-  it("should_render_unlock_icon_when_flow_is_not_locked", () => {
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    expect(screen.getByTestId("icon-Unlock")).toBeInTheDocument();
-    expect(screen.queryByTestId("icon-Lock")).not.toBeInTheDocument();
-  });
-
-  it("should_render_lock_icon_when_flow_is_locked", () => {
-    mockCurrentFlow.locked = true;
-
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    expect(screen.getByTestId("icon-Lock")).toBeInTheDocument();
-    expect(screen.queryByTestId("icon-Unlock")).not.toBeInTheDocument();
-  });
-
-  it("should_show_unlock_flow_title_when_flow_is_locked", () => {
-    mockCurrentFlow.locked = true;
-
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    expect(screen.getByTitle("Unlock flow")).toBeInTheDocument();
-  });
-
-  it("should_show_lock_flow_title_when_flow_is_not_locked", () => {
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    expect(screen.getByTitle("Lock flow")).toBeInTheDocument();
-  });
-
-  it("should_call_save_flow_and_set_current_flow_when_lock_button_clicked", async () => {
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    const lockButton = screen.getByTestId("lock-status");
-    fireEvent.click(lockButton);
-
-    await waitFor(() => {
-      expect(mockSaveFlow).toHaveBeenCalledTimes(1);
-      expect(mockSetCurrentFlow).toHaveBeenCalledTimes(1);
-    });
-
-    const savedFlow = (mockSaveFlow.mock.calls as unknown[][])[0]?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(savedFlow?.locked).toBe(true);
-  });
-
-  it("should_toggle_lock_state_from_locked_to_unlocked", async () => {
-    mockCurrentFlow.locked = true;
-
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    const lockButton = screen.getByTestId("lock-status");
-    fireEvent.click(lockButton);
-
-    await waitFor(() => {
-      expect(mockSaveFlow).toHaveBeenCalledTimes(1);
-    });
-
-    const savedFlow = (mockSaveFlow.mock.calls as unknown[][])[0]?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(savedFlow?.locked).toBe(false);
-  });
-
-  it("should_apply_destructive_color_class_when_flow_is_locked", () => {
-    mockCurrentFlow.locked = true;
-
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    const icon = screen.getByTestId("icon-Lock");
-    expect(icon.className).toContain("text-destructive");
-  });
-
-  it("should_not_apply_destructive_color_class_when_flow_is_unlocked", () => {
-    render(<MemoizedCanvasControls {...defaultProps} />);
-
-    const icon = screen.getByTestId("icon-Unlock");
-    expect(icon.className).not.toContain("text-destructive");
-  });
-
-  it("should_render_inside_canvas_controls_wrapper", () => {
+  it("should_render_canvas_controls_wrapper", () => {
     render(<MemoizedCanvasControls {...defaultProps} />);
 
     expect(screen.getByTestId("canvas-controls")).toBeInTheDocument();
-    expect(screen.getByTestId("lock-status")).toBeInTheDocument();
   });
+
+  it("should_not_render_lock_icon", () => {
+    render(<MemoizedCanvasControls {...defaultProps} />);
+
+    expect(screen.queryByTestId("icon-Lock")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("icon-Unlock")).not.toBeInTheDocument();
+  });
+
+  it("should_not_render_lock_icon_when_flow_is_locked", () => {
+    mockCurrentFlow.locked = true;
+
+    render(<MemoizedCanvasControls {...defaultProps} />);
+
+    expect(screen.queryByTestId("icon-Lock")).not.toBeInTheDocument();
+  });
+
+  it("should accept optional isAgentWorking prop without error", () => {
+    expect(() =>
+      render(
+        <MemoizedCanvasControls {...defaultProps} isAgentWorking={true} />,
+      ),
+    ).not.toThrow();
+    expect(screen.getByTestId("canvas-controls")).toBeInTheDocument();
+  });
+
+  it("forwards the permission read-only state to canvas controls", () => {
+    render(<MemoizedCanvasControls {...defaultProps} isReadOnly />);
+
+    expect(screen.getByTestId("canvas-controls")).toHaveAttribute(
+      "data-effective-locked",
+      "true",
+    );
+  });
+
+  it("should be memoized", () => {
+    expect(MemoizedCanvasControls.$$typeof.toString()).toContain(
+      "Symbol(react.memo)",
+    );
+  });
+
+  it("keeps the assistant reachable when only its own run locks editing", () => {
+    mockAssistantState.isAssistantProcessing = true;
+
+    render(<MemoizedCanvasControls {...defaultProps} />);
+
+    const controls = screen.getByTestId("canvas-controls");
+    expect(controls).toHaveAttribute("data-effective-locked", "true");
+    expect(controls).toHaveAttribute("data-assistant-locked", "false");
+  });
+
+  it.each([
+    ["flow lock", true, false, false],
+    ["permission restriction", false, true, false],
+    ["external agent", false, false, true],
+  ])(
+    "preserves the %s during assistant processing",
+    (_reason, locked, isReadOnly, isAgentWorking) => {
+      mockCurrentFlow.locked = locked;
+      mockAssistantState.isAssistantProcessing = true;
+
+      render(
+        <MemoizedCanvasControls
+          {...defaultProps}
+          isReadOnly={isReadOnly}
+          isAgentWorking={isAgentWorking}
+        />,
+      );
+
+      const controls = screen.getByTestId("canvas-controls");
+      expect(controls).toHaveAttribute("data-effective-locked", "true");
+      expect(controls).toHaveAttribute("data-assistant-locked", "true");
+    },
+  );
 });

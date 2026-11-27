@@ -5,6 +5,7 @@ no I/O, no network.
 """
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,17 @@ REGISTRY = {
             },
         },
     ),
+    "WithMeta": _make_template(
+        "With Meta",
+        template_fields={
+            "_type": "CustomComponent",  # non-dict reserved template entry
+            "input_value": {
+                "display_name": "Input",
+                "type": "str",
+                "value": "",
+            },
+        },
+    ),
     "OpenAIModel": _make_template(
         "OpenAI",
         outputs=[
@@ -110,6 +122,161 @@ def _fresh_flow(name="Test Flow"):
 # ---------------------------------------------------------------------------
 # Flow
 # ---------------------------------------------------------------------------
+
+
+class TestConfigureValidation:
+    @pytest.fixture
+    def configured_flow(self):
+        registry = {
+            "Configurable": _make_template(
+                "Configurable",
+                template_fields={
+                    "_type": "CustomComponent",
+                    "operator": {"type": "str", "options": ["equals", "contains"], "value": "equals"},
+                    "temperature": {"type": "float", "range_spec": {"min": 0.0, "max": 1.0}, "value": 0.1},
+                    # Shipped default below its own range (Agent.max_tokens: 0 = no limit).
+                    "max_tokens": {"type": "int", "range_spec": {"min": 1, "max": 10}, "value": 0},
+                    "model": {"type": "model", "value": [], "options": []},
+                    "input_value": {"type": "str", "value": "EXISTING_GLOBAL", "load_from_db": True},
+                },
+            ),
+        }
+        flow = _fresh_flow()
+        component_id = add_component(flow, "Configurable", registry)["id"]
+        return flow, component_id
+
+    @pytest.mark.parametrize(
+        ("invalid_params", "message"),
+        [
+            ({"operator": "greater_than"}, "Expected one of"),
+            ({"temperature": -0.1}, "temperature"),
+            ({"temperature": 42.0}, "temperature"),
+            ({"temperature": 10**400}, "temperature"),
+            ({"temperature": "0.5"}, "Expected a number"),
+            ({"temperature": True}, "Expected a number"),
+            ({"temperature": float("nan")}, "temperature"),
+            ({"temperature": float("inf")}, "temperature"),
+            ({"max_tokens": 11}, "max_tokens"),
+            ({"not_a_field": "x"}, "Unknown parameter"),
+            ({"_type": "x"}, "reserved template entry"),
+        ],
+    )
+    def test_rejects_invalid_params_atomically(self, configured_flow, invalid_params, message):
+        flow, component_id = configured_flow
+        params = {"input_value": "literal", "model": '{"provider": "OpenAI", "name": "gpt-4o"}', **invalid_params}
+        before = deepcopy(flow)
+        original_model = params["model"]
+
+        with pytest.raises(ValueError, match=message):
+            configure_component(flow, component_id, params)
+
+        assert flow == before
+        assert params["model"] == original_model
+
+    @pytest.mark.parametrize("temperature", [0.0, 0.5, 1.0])
+    def test_accepts_valid_values_and_normalizes_model(self, configured_flow, temperature):
+        flow, component_id = configured_flow
+        params = {
+            "operator": "contains",
+            "temperature": temperature,
+            "input_value": "literal",
+            "model": '{"provider": "OpenAI", "name": "gpt-4o"}',
+        }
+        configure_component(flow, component_id, params)
+
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        assert fields["operator"]["value"] == "contains"
+        assert fields["temperature"]["value"] == temperature
+        assert fields["input_value"]["load_from_db"] is False
+        assert fields["model"]["value"] == params["model"] == [{"provider": "OpenAI", "name": "gpt-4o"}]
+
+    def test_accepts_current_value_even_outside_range(self, configured_flow):
+        flow, component_id = configured_flow
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        configure_component(flow, component_id, {"max_tokens": 0})
+        assert fields["max_tokens"]["value"] == 0
+        configure_component(flow, component_id, {"max_tokens": 5})
+        with pytest.raises(ValueError, match="max_tokens"):
+            configure_component(flow, component_id, {"max_tokens": 0})
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ({"type": "str", "options": ["known"], "value": "known", "combobox": True}, "custom"),
+            ({"type": "str", "options": ["a", "b"], "value": ["a"], "list": True}, ["a", "b"]),
+            ({"type": "str", "options": [], "value": ""}, "custom"),
+            ({"type": "str", "options": ["a"], "value": "a"}, None),
+            (
+                {"type": "duration", "options": ["Minutes", "Hours", "Days"], "value": {"unit": "Days", "value": 3}},
+                {"unit": "Hours", "value": 2},
+            ),
+            # Gate is by type: a structured value is accepted even after a scalar was written.
+            (
+                {"type": "duration", "options": ["Minutes", "Hours", "Days"], "value": "Hours"},
+                {"unit": "Hours", "value": 2},
+            ),
+            (
+                {"type": "sortableList", "options": [{"name": "Local"}, {"name": "AWS"}], "value": [{"name": "Local"}]},
+                [{"name": "AWS"}],
+            ),
+            ({"type": "tab", "options": ["JSON", "Table"], "value": "JSON"}, "Data"),
+            ({"type": "tab", "options": ["JSON", "Table"], "value": "JSON"}, "DataFrame"),
+            ({"type": "tab", "options": ["JSON", "Table"], "value": "JSON"}, ""),
+        ],
+    )
+    def test_preserves_option_compatibility(self, configured_flow, field, value):
+        flow, component_id = configured_flow
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        fields["choice"] = field
+        configure_component(flow, component_id, {"choice": value})
+        assert fields["choice"]["value"] == value
+
+    def test_rejects_invalid_list_selection(self, configured_flow):
+        flow, component_id = configured_flow
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        fields["choice"] = {"type": "str", "options": ["a", "b"], "value": ["a"], "list": True}
+        before = deepcopy(flow)
+        with pytest.raises(ValueError, match="Expected one of"):
+            configure_component(flow, component_id, {"choice": ["a", "invalid"]})
+        assert flow == before
+
+    def test_open_list_field_requires_a_list(self, configured_flow):
+        """Action-picker and multiselect fields ship options=[] but still take lists."""
+        flow, component_id = configured_flow
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        fields["decisions"] = {"type": "actionPicker", "options": [], "value": ["Approve"], "list": True}
+        configure_component(flow, component_id, {"decisions": ["Approve", "Reject"]})
+        assert fields["decisions"]["value"] == ["Approve", "Reject"]
+        with pytest.raises(ValueError, match="Expected a list"):
+            configure_component(flow, component_id, {"decisions": "Approve"})
+        # An already malformed scalar is not re-affirmed by the re-set shortcut.
+        fields["decisions"]["value"] = "Approve"
+        with pytest.raises(ValueError, match="Expected a list"):
+            configure_component(flow, component_id, {"decisions": "Approve"})
+
+    @pytest.mark.parametrize("combobox", [False, True])
+    def test_rejects_scalar_for_list_options(self, configured_flow, combobox):
+        flow, component_id = configured_flow
+        fields = flow["data"]["nodes"][0]["data"]["node"]["template"]
+        fields["choice"] = {
+            "type": "str",
+            "options": ["a", "b"],
+            "value": ["a"],
+            "list": True,
+            "combobox": combobox,
+        }
+        before = deepcopy(flow)
+        with pytest.raises(ValueError, match="Expected a list"):
+            configure_component(flow, component_id, {"choice": "a"})
+        assert flow == before
+
+    @pytest.mark.parametrize("node_data", [{}, {"node": {}}])
+    def test_unknown_field_does_not_create_template(self, node_data):
+        flow = {"data": {"nodes": [{"id": "test", "data": node_data}]}}
+        before = deepcopy(flow)
+        with pytest.raises(ValueError, match="Unknown parameter"):
+            configure_component(flow, "test", {"unknown": "value"})
+        assert flow == before
 
 
 class TestFlow:
@@ -191,6 +358,18 @@ class TestComponent:
         node = flow["data"]["nodes"][0]
         assert node["data"]["node"]["template"]["input_value"]["value"] == "Hello"
 
+    def test_configure_component_marks_explicit_value_as_literal(self):
+        flow = _fresh_flow()
+        r = add_component(flow, "ChatInput", REGISTRY)
+        field = flow["data"]["nodes"][0]["data"]["node"]["template"]["input_value"]
+        field["value"] = "EXISTING_GLOBAL"
+        field["load_from_db"] = True
+
+        configure_component(flow, r["id"], {"input_value": "Hello"})
+
+        assert field["value"] == "Hello"
+        assert field["load_from_db"] is False
+
     def test_configure_nonexistent_raises(self):
         flow = _fresh_flow()
         with pytest.raises(ValueError, match="Component not found"):
@@ -201,6 +380,18 @@ class TestComponent:
         r = add_component(flow, "ChatInput", REGISTRY)
         with pytest.raises(ValueError, match="Unknown parameter"):
             configure_component(flow, r["id"], {"nonexistent_field": "val"})
+
+    def test_should_reject_when_param_targets_non_dict_template_entry(self):
+        # Bug I7: configure_component silently wrapped a non-dict reserved
+        # template entry (e.g. "_type") into {"value": ...}, corrupting the
+        # node. It must reject the key instead.
+        flow = _fresh_flow()
+        r = add_component(flow, "WithMeta", REGISTRY)
+        with pytest.raises(ValueError, match="not a configurable field"):
+            configure_component(flow, r["id"], {"_type": "Hijacked"})
+        node = flow["data"]["nodes"][0]
+        # The reserved entry must remain the original string, untouched.
+        assert node["data"]["node"]["template"]["_type"] == "CustomComponent"
 
     def test_get_component(self):
         flow = _fresh_flow()
@@ -337,8 +528,8 @@ class TestConnect:
     def test_add_connection_is_idempotent(self):
         """Repeating add_connection for the same pair must not duplicate the edge.
 
-        Regression for LE-866: connecting components via batch (or after the
-        edge was already created in the UI) appended a second edge with the
+        Regression: connecting components via batch (or after the edge
+        was already created in the UI) appended a second edge with the
         same connection, double-wiring the flow at runtime.
         """
         flow = _fresh_flow()
@@ -352,10 +543,11 @@ class TestConnect:
     def test_add_connection_dedupes_against_ui_saved_edges(self):
         """Re-adding connections to a real UI-saved flow must not grow the edge list.
 
-        Regression for LE-866 against an actual UI-exported fixture. UI-saved
-        edges from older Langflow versions use the `xy-edge__` id prefix
-        instead of `reactflow__edge-`, so dedup must be structural (source,
-        target, handle name, handle fieldName) rather than by edge id.
+        Regression against an actual UI-exported fixture. UI-saved edges
+        from older Langflow versions use the `xy-edge__` id prefix
+        instead of `reactflow__edge-`, so dedup must be structural
+        (source, target, handle name, handle fieldName) rather than by
+        edge id.
         """
         fixture = Path(__file__).parent.parent / "data" / "MemoryChatbotNoLLM.json"
         flow = json.loads(fixture.read_text())
@@ -414,6 +606,304 @@ class TestConnect:
         assert conns[0]["target_id"] == r2["id"]
         assert conns[0]["source_output"] == "message"
         assert conns[0]["target_input"] == "input_value"
+
+
+# Registries dedicated to tool-mode behavior tests. They use the same
+# pattern as real Langflow components: tool_mode=True on an INPUT, plain
+# data/message outputs. The shapes mirror what the API returns from /all
+# for components like FirecrawlScrapeApi, WebSearchTool, etc.
+
+TOOL_REGISTRY = {
+    # Mirrors FirecrawlScrapeApi: tool_mode=True on the url input, single
+    # plain output that has no tool_mode flag of its own.
+    "FirecrawlScrapeApi": _make_template(
+        "Firecrawl Scrape API",
+        outputs=[{"name": "data", "types": ["Data"]}],
+        template_fields={
+            "api_key": {"type": "SecretStr", "required": True, "show": True},
+            "url": {
+                "type": "str",
+                "tool_mode": True,
+                "required": True,
+                "show": True,
+                "input_types": ["Message"],
+            },
+        },
+    ),
+    # Generic tool-capable component using the MessageTextInput pattern.
+    "WebSearchTool": _make_template(
+        "Web Search Tool",
+        outputs=[{"name": "result", "types": ["Message"]}],
+        template_fields={
+            "query": {
+                "type": "str",
+                "tool_mode": True,
+                "show": True,
+                "input_types": ["Message"],
+            },
+        },
+    ),
+    # Component without any tool_mode input — should NOT auto-flip, even though
+    # its output carries tool_mode=True (the serialized default: 89 of the 127
+    # bundled components have it, ChatInput included).
+    "PlainOutput": _make_template(
+        "Plain Output",
+        outputs=[{"name": "data", "types": ["Data"], "tool_mode": True}],
+        template_fields={
+            "value": {"type": "str", "show": True, "input_types": ["Message"]},
+        },
+    ),
+    # Mirrors RunFlow: no tool_mode input, but the class opts into a synthesized
+    # toolset output via add_tool_output — the other half of _handle_tool_mode.
+    "ExplicitToolOutput": {
+        "display_name": "Explicit Tool Output",
+        "base_classes": [],
+        "outputs": [{"name": "data", "types": ["Data"]}],
+        "template": {"value": {"type": "str", "show": True}},
+        "add_tool_output": True,
+    },
+    # Agent target with a `tools` input that accepts Tool type.
+    "Agent": _make_template(
+        "Agent",
+        outputs=[{"name": "response", "types": ["Message"]}],
+        template_fields={
+            "tools": {
+                "display_name": "Tools",
+                "type": "other",
+                "value": "",
+                "input_types": ["Tool"],
+            },
+            "input_value": {
+                "display_name": "Input",
+                "type": "str",
+                "value": "",
+                "input_types": ["Message"],
+            },
+        },
+    ),
+}
+
+
+class TestConnectComponentAsTool:
+    """add_connection must auto-flip tool_mode when wiring `component_as_tool`.
+
+    A component declares tool support via ``tool_mode=True`` on one or more
+    INPUT fields. The static template's outputs do NOT contain
+    ``component_as_tool`` until tool mode is enabled at runtime (see
+    ``Component._handle_tool_mode``). For the flow builder to honor a
+    ``Foo.component_as_tool -> Agent.tools`` edge produced by the LLM, it
+    must:
+
+    1. Recognize that the source has at least one tool-mode-capable input
+    2. Flip ``tool_mode=True`` on the source node's template
+    3. Replace the source's outputs with the synthesized tool output
+    4. Then add the edge
+
+    Without step 2, ``_resolve_output_types`` cannot find the output and
+    raises ``ValueError("Output 'component_as_tool' not found...")``, which
+    is exactly the failure the LLM reported back to the user.
+    """
+
+    def test_should_auto_enable_tool_mode_when_connecting_via_component_as_tool(self):
+        flow = _fresh_flow()
+        source = add_component(flow, "FirecrawlScrapeApi", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        # The source node's template must reflect tool_mode=True
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        assert src_node["data"]["node"]["tool_mode"] is True
+
+    def test_should_replace_source_outputs_with_tool_output(self):
+        flow = _fresh_flow()
+        source = add_component(flow, "FirecrawlScrapeApi", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        outputs = src_node["data"]["node"]["outputs"]
+        names = [o["name"] for o in outputs]
+        assert "component_as_tool" in names
+        tool_output = next(o for o in outputs if o["name"] == "component_as_tool")
+        assert "Tool" in tool_output["types"]
+
+    def test_should_add_edge_with_tool_output_after_auto_flip(self):
+        flow = _fresh_flow()
+        source = add_component(flow, "FirecrawlScrapeApi", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        assert len(flow["data"]["edges"]) == 1
+        edge = flow["data"]["edges"][0]
+        assert edge["source"] == source
+        assert edge["target"] == target
+        assert edge["data"]["sourceHandle"]["name"] == "component_as_tool"
+
+    @pytest.mark.parametrize("component_type", ["FirecrawlScrapeApi", "WebSearchTool"])
+    def test_should_auto_flip_for_any_component_with_tool_mode_input(self, component_type):
+        """Generic across components — works for any tool_mode=True input."""
+        flow = _fresh_flow()
+        source = add_component(flow, component_type, TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        assert src_node["data"]["node"]["tool_mode"] is True
+        assert any(o["name"] == "component_as_tool" for o in src_node["data"]["node"]["outputs"])
+
+    def test_should_reject_component_as_tool_when_source_has_no_tool_mode_input(self):
+        """If the source genuinely doesn't support tool mode, fail with a clear error.
+
+        PlainOutput has no tool_mode=True input — connecting via
+        component_as_tool is meaningless and must surface as a domain error,
+        not be silently auto-enabled. Its OUTPUT carries tool_mode=True, which
+        marks what a toolset would expose rather than whether one exists.
+        """
+        flow = _fresh_flow()
+        source = add_component(flow, "PlainOutput", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        with pytest.raises(ValueError, match=r"component_as_tool|tool mode"):
+            add_connection(flow, source, "component_as_tool", target, "tools")
+
+        # The refusal must leave the node untouched — no dead tool mode behind it.
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        assert src_node["data"]["node"].get("tool_mode", False) is False
+        assert {o["name"] for o in src_node["data"]["node"]["outputs"]} == {"data"}
+        assert flow["data"]["edges"] == []
+
+    def test_should_auto_flip_when_source_declares_add_tool_output(self):
+        """RunFlow-shaped source: no tool_mode input, explicit add_tool_output."""
+        flow = _fresh_flow()
+        source = add_component(flow, "ExplicitToolOutput", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        assert src_node["data"]["node"]["tool_mode"] is True
+        assert [o["name"] for o in src_node["data"]["node"]["outputs"]] == ["component_as_tool"]
+
+    def test_should_accept_stale_node_whose_capability_only_shows_in_the_registry(self):
+        """A tool-capable node saved before add_tool_output was serialized still connects.
+
+        ``add_tool_output`` only started being written into templates this
+        release, so every previously saved RunFlow node carries neither
+        capability signal — and RunFlow is the one bundled component that has no
+        ``tool_mode`` input to fall back on. Refusing those would break the exact
+        wiring RunFlow exists for, so the registry entry for the node's type is
+        consulted before giving up.
+        """
+        flow = _fresh_flow()
+        source = add_component(flow, "ExplicitToolOutput", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        # Age the node back to a pre-flag template.
+        src_node["data"]["node"].pop("add_tool_output", None)
+        assert src_node["data"]["type"] == "ExplicitToolOutput"
+
+        add_connection(flow, source, "component_as_tool", target, "tools", registry=TOOL_REGISTRY)
+
+        assert src_node["data"]["node"]["tool_mode"] is True
+        assert len(flow["data"]["edges"]) == 1
+
+    def test_should_still_reject_a_stale_node_that_is_not_tool_capable(self):
+        """The registry fallback widens the check to the live definition, not to everything."""
+        flow = _fresh_flow()
+        source = add_component(flow, "PlainOutput", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        with pytest.raises(ValueError, match=r"predates the capability flag"):
+            add_connection(flow, source, "component_as_tool", target, "tools", registry=TOOL_REGISTRY)
+
+        assert flow["data"]["edges"] == []
+
+    def test_should_reject_pre_flipped_node_without_tool_mode_capability(self):
+        """A node already carrying the toolset output is re-checked, not trusted.
+
+        Nodes in this shape exist because the guard used to accept output-side
+        tool_mode and flip anything. Trusting the flipped state would keep
+        building on a node whose component_as_tool output nothing can produce.
+        """
+        flow = _fresh_flow()
+        source = add_component(flow, "PlainOutput", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        src_node["data"]["node"]["tool_mode"] = True
+        src_node["data"]["node"]["outputs"] = [{"name": "component_as_tool", "types": ["Tool"]}]
+
+        with pytest.raises(ValueError, match=r"component_as_tool|tool mode"):
+            add_connection(flow, source, "component_as_tool", target, "tools")
+
+        assert flow["data"]["edges"] == []
+
+    def test_should_not_touch_source_when_connecting_via_normal_output(self):
+        """Non-tool edges must not flip tool_mode (regression guard)."""
+        flow = _fresh_flow()
+        source = add_component(flow, "WebSearchTool", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "result", target, "input_value")
+
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        assert src_node["data"]["node"].get("tool_mode", False) is False
+        # The original outputs are preserved
+        assert {o["name"] for o in src_node["data"]["node"]["outputs"]} == {"result"}
+
+    def test_synthesized_tool_output_matches_canonical_langflow_shape(self):
+        """The auto-flipped output must contain every field a real saved tool output has.
+
+        Sample taken from starter_projects/Travel Planning Agents.json — when
+        any field is missing the backend's /custom_component/update endpoint
+        crashes on the canvas with "string indices must be integers, not 'str'"
+        because downstream serializers expect the full Output schema.
+        """
+        flow = _fresh_flow()
+        source = add_component(flow, "FirecrawlScrapeApi", TOOL_REGISTRY)["id"]
+        target = add_component(flow, "Agent", TOOL_REGISTRY)["id"]
+
+        add_connection(flow, source, "component_as_tool", target, "tools")
+
+        src_node = next(n for n in flow["data"]["nodes"] if n["data"]["id"] == source)
+        tool_output = next(o for o in src_node["data"]["node"]["outputs"] if o["name"] == "component_as_tool")
+
+        # Required keys present in every real Langflow tool output entry.
+        required_keys = {
+            "allows_loop",
+            "cache",
+            "display_name",
+            "group_outputs",
+            "hidden",
+            "method",
+            "name",
+            "options",
+            "required_inputs",
+            "selected",
+            "tool_mode",
+            "types",
+            "value",
+        }
+        missing = required_keys - set(tool_output.keys())
+        assert not missing, f"Synthesized tool output is missing keys: {missing}"
+
+        # Canonical values that downstream code asserts on.
+        assert tool_output["name"] == "component_as_tool"
+        assert tool_output["display_name"] == "Toolset"
+        assert tool_output["method"] == "to_toolkit"
+        assert tool_output["types"] == ["Tool"]
+        assert tool_output["selected"] == "Tool"
+        assert tool_output["tool_mode"] is True
+        assert tool_output["cache"] is True
+        assert tool_output["allows_loop"] is False
+        assert tool_output["group_outputs"] is False
+        assert tool_output["hidden"] is False
+        assert tool_output["options"] is None
+        assert tool_output["required_inputs"] is None
+        assert tool_output["value"] == "__UNDEFINED__"
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +1425,38 @@ config:
         result = parse_flow_spec(spec)
         assert "You are a helpful assistant." in result["config"]["A"]["system_prompt"]
         assert "Be concise." in result["config"]["A"]["system_prompt"]
+
+    def test_multiline_block_does_not_swallow_the_next_config_key(self):
+        # Production bug: a `Node.field:` key with NO inline value (e.g.
+        # `C.model:` whose value is on following lines) was not matched by
+        # _CONFIG_KEY_RE (it required a colon-SPACE-value), so while a
+        # `|` block was open the next key got appended into the block.
+        # Result: system_prompt polluted + the model config lost (Agent
+        # built with no model).
+        spec = """\
+name: Bug
+
+nodes:
+  C: Agent
+
+config:
+  C.system_prompt: |
+    You are an assistant.
+    Be concise.
+  C.model:
+    - provider: OpenAI
+      name: gpt-4o
+"""
+        result = parse_flow_spec(spec)
+
+        cfg = result["config"]["C"]
+        # The block scalar must STOP at the next key — not absorb it.
+        assert "C.model" not in cfg["system_prompt"]
+        assert "provider" not in cfg["system_prompt"]
+        assert "gpt-4o" not in cfg["system_prompt"]
+        assert cfg["system_prompt"].strip().endswith("Be concise.")
+        # `C.model` must be parsed as its own config entry.
+        assert "model" in cfg
 
     def test_config_multiple_nodes(self):
         spec = """\

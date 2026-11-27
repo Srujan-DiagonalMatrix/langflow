@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 from uuid import UUID
@@ -11,13 +10,14 @@ from fastapi import HTTPException, Query, status
 from fastapi_pagination import Params
 from lfx.log.logger import logger
 from lfx.services.adapters.deployment.exceptions import (
+    DeploymentNotFoundError,
     DeploymentServiceError,
     ResourceConflictError,
     http_status_for_deployment_error,
 )
 from lfx.services.adapters.deployment.schema import (
     BaseFlowArtifact,
-    DeploymentListParams,
+    DeploymentGetResult,
     DeploymentType,
     DeploymentUpdateResult,
     SnapshotListParams,
@@ -31,6 +31,13 @@ from lfx.services.interfaces import DeploymentServiceProtocol
 from sqlalchemy import and_, literal, union_all
 from sqlmodel import col, func, select
 
+from langflow.api.v1.mappers.deployments.contracts import ProviderSnapshotBinding
+from langflow.api.v1.mappers.deployments.sync import (
+    extract_verified_provider_snapshot_ids,
+    extract_verified_snapshot_ids,
+    fetch_provider_resource_keys,
+    sync_attachment_snapshot_ids,
+)
 from langflow.api.v1.schemas.deployments import (
     DeploymentCreateRequest,
     DeploymentUpdateRequest,
@@ -38,9 +45,12 @@ from langflow.api.v1.schemas.deployments import (
 from langflow.initial_setup.setup import get_or_create_default_folder
 from langflow.services.adapters.deployment.context import deployment_provider_scope
 from langflow.services.database.models.deployment.crud import (
+    DeploymentMetadataUpdate,
     count_deployments_by_provider,
     delete_deployment_by_id,
     list_deployments_page,
+    update_deployment_metadata,
+    update_deployment_metadata_batch,
 )
 from langflow.services.database.models.deployment.crud import (
     get_deployment as get_deployment_db,
@@ -49,28 +59,42 @@ from langflow.services.database.models.deployment.model import Deployment
 from langflow.services.database.models.deployment_provider_account.crud import (
     get_provider_account_by_id as get_provider_account_row_by_id,
 )
+from langflow.services.database.models.deployment_provider_account.crud import (
+    get_provider_account_by_id_unscoped as get_provider_account_row_by_id_unscoped,
+)
 from langflow.services.database.models.deployment_provider_account.model import DeploymentProviderAccount
 from langflow.services.database.models.flow.model import Flow
 from langflow.services.database.models.flow_version.model import FlowVersion
 from langflow.services.database.models.flow_version_deployment_attachment.crud import (
+    count_attachments_by_deployment_ids,
     count_deployment_attachments,
     create_deployment_attachment,
     delete_deployment_attachment,
+    delete_unbound_attachments,
     get_deployment_attachment,
-    list_attachments_by_deployment_ids,
     list_deployment_attachments,
     list_deployment_attachments_with_versions,
     update_deployment_attachment_provider_snapshot_id,
 )
-from langflow.services.database.models.flow_version_deployment_attachment.model import (
-    FlowVersionDeploymentAttachment,
-)
 from langflow.services.database.models.folder.model import Folder
+from langflow.services.database.utils import require_non_empty
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from lfx.services.authorization.base import ResourceVisibilityScope
+
     from langflow.api.utils import DbSession
+    from langflow.services.database.models.flow_version_deployment_attachment.model import (
+        FlowVersionDeploymentAttachment,
+    )
 
     from .base import BaseDeploymentMapper
+
+
+def _dedup_uuids(items: Sequence[UUID]) -> list[UUID]:
+    """Return unique UUIDs (first-seen order preserved)."""
+    return list(dict.fromkeys(items))
 
 
 def parse_flow_version_reference_ids(reference_ids: Sequence[UUID | str]) -> list[UUID]:
@@ -85,7 +109,7 @@ def parse_flow_version_reference_ids(reference_ids: Sequence[UUID | str]) -> lis
             flow_version_ids.append(UUID(flow_version_ref_str))
         except ValueError as exc:
             msg = f"Invalid flow version id: {flow_version_ref}"
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg) from exc
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=msg) from exc
     return flow_version_ids
 
 
@@ -161,7 +185,7 @@ async def build_flow_artifacts_from_flow_versions(
     for row in rows:
         if row.flow_version_data is None:
             msg = f"Flow version {row.flow_version_id} has no data (snapshot may be corrupted)."
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=msg)
         artifacts.append(
             (
                 row.flow_version_id,
@@ -229,7 +253,7 @@ async def build_project_scoped_flow_artifacts_from_flow_versions(
     for row in rows:
         if row.flow_version_data is None:
             msg = f"Flow version {row.flow_version_id} has no data (snapshot may be corrupted)."
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=msg)
         artifacts.append(
             (
                 row.flow_version_id,
@@ -255,7 +279,7 @@ async def validate_project_scoped_flow_version_ids(
     """Ensure all flow-version ids belong to flows in a specific project."""
     if not flow_version_ids:
         return
-    unique_flow_version_ids = list(dict.fromkeys(flow_version_ids))
+    unique_flow_version_ids = _dedup_uuids(flow_version_ids)
     matched_count = int(
         (
             await db.exec(
@@ -280,6 +304,85 @@ async def validate_project_scoped_flow_version_ids(
     if matched_count != len(unique_flow_version_ids):
         msg = "One or more flow version ids are not checkpoints of flows in the selected project."
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=msg)
+
+
+async def flow_ids_for_version_ids(
+    *,
+    flow_version_ids: list[UUID],
+    owner_id: UUID,
+    db,
+) -> list[UUID]:
+    """Return distinct flow ids for ``flow_version_ids`` in ``owner_id``'s namespace.
+
+    Every unique version id must resolve to a row (matched count == unique input
+    length). An empty match set alone is not enough — that would also pass when
+    versions are missing. Many versions may share one flow; the returned list is
+    de-duplicated for authorization callers.
+
+    Raises:
+        HTTPException: 404 when one or more version ids are missing under
+            ``owner_id``.
+    """
+    if not flow_version_ids:
+        return []
+
+    unique_flow_version_ids = _dedup_uuids(flow_version_ids)
+    matched_flow_ids = list(
+        (
+            await db.exec(
+                select(FlowVersion.flow_id).where(
+                    FlowVersion.user_id == owner_id,
+                    col(FlowVersion.id).in_(unique_flow_version_ids),
+                )
+            )
+        ).all()
+    )
+    if len(matched_flow_ids) != len(unique_flow_version_ids):
+        msg = "One or more flow version ids were not found."
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=msg)
+    return _dedup_uuids(matched_flow_ids)
+
+
+async def ensure_flow_deploy_for_version_ids(
+    *,
+    user: Any,
+    flow_version_ids: list[UUID],
+    owner_id: UUID,
+    db,
+    project_id: UUID | None = None,
+    workspace_id: UUID | None = None,
+) -> None:
+    """Authorize ``FlowAction.DEPLOY`` for every distinct flow behind ``flow_version_ids``.
+
+    Deployment create/update/snapshot replacement publish flow artifacts to the
+    provider. Holding ``deployment:create`` / ``deployment:write`` is not enough —
+    each affected flow must also pass ``flow:deploy`` before artifacts are read
+    or the provider is called. Versions are resolved in ``owner_id``'s namespace
+    (the deployment / flow owner); ``user`` remains the actor for the decision.
+
+    ``project_id`` / ``workspace_id`` become the authz domain (``project:{id}`` /
+    ``workspace:{id}``) so project-scoped ``flow:deploy`` grants match. Flow
+    routes use ``folder_id`` for the same project scope.
+
+    Resolution and authorization are split so the DB load is one query and the
+    permission check is a batched ``batch_enforce`` (not N ``ensure_flow_permission``
+    round-trips). Missing versions fail with 404 before any enforce call.
+    """
+    from langflow.services.authorization import FlowAction, ensure_flows_permission
+
+    flow_ids = await flow_ids_for_version_ids(
+        flow_version_ids=flow_version_ids,
+        owner_id=owner_id,
+        db=db,
+    )
+    await ensure_flows_permission(
+        user,
+        FlowAction.DEPLOY,
+        flow_ids=flow_ids,
+        flow_user_id=owner_id,
+        folder_id=project_id,
+        workspace_id=workspace_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -371,6 +474,32 @@ async def get_owned_provider_account_or_404(
     return provider_account
 
 
+async def get_shared_listing_provider_account_or_404(
+    *,
+    provider_id: UUID,
+    db: DbSession,
+) -> DeploymentProviderAccount:
+    """Resolve a provider account by id alone for the deployment-list prefilter path.
+
+    Used by ``list_deployments`` *only* when ``visible_id_prefilter`` returns a
+    concrete list (a registered authorization plugin is engaged). A shared
+    deployment lives under its *owner's* provider account, so the strict owner
+    gate (``get_owned_provider_account_or_404``) would 404 a cross-user reader
+    before the ``(owner ⊕ visible)`` SQL union in ``list_deployments_synced``
+    could surface the row. Loading the account by id here only widens which
+    ``provider_key`` may be resolved (adapter/mapper); row-level access stays
+    governed by that union plus ``ensure_deployment_permission``, and the list
+    response carries no provider secrets (only ``provider_key`` is read).
+
+    The OSS pass-through always declines the prefilter, so this path is never
+    taken on default installs — the owner-scoped gate is preserved there exactly.
+    """
+    provider_account = await get_provider_account_row_by_id_unscoped(db, provider_id=provider_id)
+    if provider_account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deployment provider account not found.")
+    return provider_account
+
+
 async def resolve_adapter_mapper_from_provider_id(
     provider_id: UUID,
     *,
@@ -387,12 +516,16 @@ async def resolve_adapter_mapper_from_provider_id(
 def resolve_deployment_adapter(
     provider_key: str,
 ) -> DeploymentServiceProtocol:
-    adapter_key = (provider_key or "").strip()
-    if not adapter_key:
+    try:
+        adapter_key = require_non_empty(
+            provider_key,
+            "Deployment provider account has no provider_key configured.",
+        )
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Deployment provider account has no provider_key configured.",
-        )
+            detail=str(exc),
+        ) from exc
 
     try:
         deployment_adapter = get_deployment_adapter(adapter_key)
@@ -413,6 +546,10 @@ async def get_deployment_row_or_404(
     user_id: UUID,
     db: DbSession,
 ) -> Deployment:
+    # ``get_deployment_db`` is share-aware when an authorization plugin is
+    # registered and ``LANGFLOW_AUTHZ_ENABLED`` is on; otherwise it stays
+    # owner-scoped. Routes still call ``ensure_deployment_permission`` after
+    # this to authorize the actor against the resolved deployment.
     deployment_row = await get_deployment_db(db, user_id=user_id, deployment_id=deployment_id)
     if deployment_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deployment not found.")
@@ -424,16 +561,20 @@ async def resolve_adapter_from_deployment(
     deployment_id: UUID,
     user_id: UUID,
     db: DbSession,
-) -> tuple[Deployment, DeploymentServiceProtocol, str]:
-    """Returns ``(deployment_row, adapter, provider_key)``."""
+) -> tuple[Deployment, DeploymentServiceProtocol, str, str | None]:
+    """Returns ``(deployment_row, adapter, provider_key, provider_tenant_id)``."""
     deployment_row = await get_deployment_row_or_404(deployment_id=deployment_id, user_id=user_id, db=db)
+    # The provider account lives in the deployment owner's namespace, not the
+    # actor's. For shared deployments the actor may have no provider account
+    # of their own — scope the lookup by ``deployment_row.user_id`` so a
+    # cross-user deployment share resolves correctly.
     provider_account = await get_owned_provider_account_or_404(
         provider_id=deployment_row.deployment_provider_account_id,
-        user_id=user_id,
+        user_id=deployment_row.user_id,
         db=db,
     )
     deployment_adapter = resolve_deployment_adapter(provider_account.provider_key)
-    return deployment_row, deployment_adapter, provider_account.provider_key
+    return deployment_row, deployment_adapter, provider_account.provider_key, provider_account.provider_tenant_id
 
 
 async def resolve_adapter_mapper_from_deployment(
@@ -441,19 +582,27 @@ async def resolve_adapter_mapper_from_deployment(
     deployment_id: UUID,
     user_id: UUID,
     db: DbSession,
-) -> tuple[Deployment, DeploymentServiceProtocol, BaseDeploymentMapper, str]:
-    """Returns ``(deployment_row, adapter, mapper, provider_key)``."""
+) -> tuple[Deployment, DeploymentServiceProtocol, BaseDeploymentMapper, str, str | None]:
+    """Returns ``(deployment_row, adapter, mapper, provider_key, provider_tenant_id)``."""
     from langflow.api.v1.mappers.deployments.registry import get_deployment_mapper
 
     deployment_row = await get_deployment_row_or_404(deployment_id=deployment_id, user_id=user_id, db=db)
+    # Resolve the provider account against the deployment owner so cross-user
+    # share grants reach the right row; see ``resolve_adapter_from_deployment``.
     provider_account = await get_owned_provider_account_or_404(
         provider_id=deployment_row.deployment_provider_account_id,
-        user_id=user_id,
+        user_id=deployment_row.user_id,
         db=db,
     )
     deployment_adapter = resolve_deployment_adapter(provider_account.provider_key)
     deployment_mapper = get_deployment_mapper(provider_account.provider_key)
-    return deployment_row, deployment_adapter, deployment_mapper, provider_account.provider_key
+    return (
+        deployment_row,
+        deployment_adapter,
+        deployment_mapper,
+        provider_account.provider_key,
+        provider_account.provider_tenant_id,
+    )
 
 
 async def resolve_project_id_for_deployment_create(
@@ -673,210 +822,139 @@ async def rollback_provider_update(
         )
 
 
-async def fetch_provider_resource_keys(
-    *,
-    deployment_adapter: DeploymentServiceProtocol,
-    user_id: UUID,
-    provider_id: UUID,
+async def sync_deployment_display_metadata(
     db: DbSession,
-    resource_keys: list[str],
-    deployment_type: DeploymentType | None = None,
-) -> set[str]:
-    """Ask the provider which *resource_keys* it recognises.
+    *,
+    deployment: Deployment,
+    provider_metadata: dict[str, Any],
+    user_id: UUID,
+) -> Deployment:
+    """Sync provider-owned display metadata into a local deployment row."""
+    # Provider metadata sync runs in the deployment owner's namespace (see RBAC
+    # actor/owner split on deployment routes). ``user_id`` must be that owner.
+    return await update_deployment_metadata(
+        db,
+        user_id=user_id,
+        deployment=deployment,
+        **provider_metadata,
+    )
 
-    Returns the set of provider-side IDs that matched.
-    """
+
+async def sync_deployment_attachment_count_for_get(
+    *,
+    deployment_mapper: BaseDeploymentMapper,
+    provider_deployment: DeploymentGetResult,
+    deployment: Deployment,
+    provider_key: str,
+    user_id: UUID,
+    db: DbSession,
+) -> int:
+    """Reconcile tracked attachments against provider binding state for this deployment."""
     try:
-        provider_view = await deployment_adapter.list(
-            user_id=user_id,
-            db=db,
-            params=DeploymentListParams(
-                deployment_types=[deployment_type] if deployment_type is not None else None,
-                provider_params={"ids": resource_keys},
-            ),
+        bindings = deployment_mapper.extract_snapshot_bindings_for_get(
+            provider_deployment,
+            resource_key=deployment.resource_key,
         )
-    except Exception as exc:
-        logger.exception(
-            "Provider list call failed for provider %s",
-            provider_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to list deployments from provider: {exc}",
-        ) from exc
-    return {str(item.id) for item in provider_view.deployments if item.id}
 
-
-async def fetch_provider_snapshot_keys(
-    *,
-    deployment_adapter: DeploymentServiceProtocol,
-    user_id: UUID,
-    provider_id: UUID,
-    db: DbSession,
-    snapshot_ids: list[str],
-) -> set[str]:
-    """Ask the provider which *snapshot_ids* it recognises.
-
-    Mirrors ``fetch_provider_resource_keys`` but for snapshots.
-    Returns the set of provider-side snapshot IDs that matched.
-    """
-    if not snapshot_ids:
-        return set()
-    try:
-        snapshot_view = await deployment_adapter.list_snapshots(
-            user_id=user_id,
-            db=db,
-            params=SnapshotListParams(snapshot_ids=snapshot_ids),
-        )
-    except Exception as exc:
-        logger.exception(
-            "Provider list_snapshots call failed for provider %s",
-            provider_id,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to list snapshots from provider: {exc}",
-        ) from exc
-    return {str(item.id) for item in snapshot_view.snapshots if item.id}
-
-
-async def sync_attachment_snapshot_ids(
-    *,
-    user_id: UUID,
-    deployment_ids: list[UUID],
-    attachments: list[FlowVersionDeploymentAttachment],
-    known_snapshot_ids: set[str],
-    db: DbSession,
-) -> dict[UUID, int]:
-    """Delete stale attachment rows and return corrected attached counts.
-
-    Any attachment whose ``provider_snapshot_id`` is not in
-    *known_snapshot_ids* is deleted.  Returns a map of
-    ``deployment_id -> remaining_attached_count`` with an entry for every
-    ID in *deployment_ids* (defaulting to 0 when all attachments were stale).
-
-    Accepts an already-fetched list of attachments to avoid per-deployment
-    queries.
-    """
-    corrected_counts: dict[UUID, int] = dict.fromkeys(deployment_ids, 0)
-    for attachment in attachments:
-        snapshot_id = (attachment.provider_snapshot_id or "").strip()
-        if snapshot_id and snapshot_id not in known_snapshot_ids:
-            logger.warning(
-                "Snapshot %s for deployment %s not found on provider — deleting stale attachment",
-                snapshot_id,
-                attachment.deployment_id,
-            )
-            await delete_deployment_attachment(
-                db,
+        async with db.begin_nested():
+            await delete_unbound_attachments(
+                db=db,
                 user_id=user_id,
-                flow_version_id=attachment.flow_version_id,
-                deployment_id=attachment.deployment_id,
+                provider_account_id=deployment.deployment_provider_account_id,
+                deployment_ids=[deployment.id],
+                bindings=bindings,
             )
-        else:
-            corrected_counts[attachment.deployment_id] = corrected_counts.get(attachment.deployment_id, 0) + 1
-    return corrected_counts
+
+        return await count_deployment_attachments(db, user_id=user_id, deployment_id=deployment.id)
+    except NotImplementedError as exc:
+        logger.error(
+            "Mapper for provider %s does not support binding-aware GET sync for deployment %s",
+            provider_key,
+            deployment.id,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                f"Deployment provider {provider_key} does not support binding-aware GET sync "
+                f"for deployment {deployment.id}."
+            ),
+        ) from exc
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "Binding-aware sync failed for deployment %s; returning unverified attachment count",
+            deployment.id,
+            exc_info=True,
+        )
+        await db.rollback()  # rollback outer session to avoid partially synced state
+        try:
+            return await count_deployment_attachments(db, user_id=user_id, deployment_id=deployment.id)
+        except Exception as exc:
+            logger.warning(
+                "Fallback attachment count query also failed for deployment %s",
+                deployment.id,
+                exc_info=True,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to retrieve the number of flows attached to deployment {deployment.id}.",
+            ) from exc
 
 
-async def sync_provider_attachment_snapshots(
+async def get_deployment_synced(
     *,
     deployment_adapter: DeploymentServiceProtocol,
     deployment_mapper: BaseDeploymentMapper,
+    deployment: Deployment,
+    provider_key: str,
     user_id: UUID,
-    provider_id: UUID,
     db: DbSession,
-    attachments: list[FlowVersionDeploymentAttachment],
-    deployment_ids: list[UUID] | None = None,
-) -> dict[UUID, int] | None:
-    """Validate attachment snapshot IDs against the provider inside a savepoint.
-
-    Returns corrected ``deployment_id -> attached_count`` values, or ``None``
-    when none of the supplied attachments carry provider-verifiable snapshot
-    IDs.
-    """
-    snapshot_ids = list(dict.fromkeys(deployment_mapper.util_snapshot_ids_to_verify(attachments)))
-    if not snapshot_ids:
-        return None
-
-    known_snapshots = await fetch_provider_snapshot_keys(
-        deployment_adapter=deployment_adapter,
-        user_id=user_id,
-        provider_id=provider_id,
-        db=db,
-        snapshot_ids=snapshot_ids,
-    )
-    if deployment_ids is None:
-        deployment_ids = list(dict.fromkeys(attachment.deployment_id for attachment in attachments))
-
-    async with db.begin_nested():
-        return await sync_attachment_snapshot_ids(
+) -> tuple[Deployment, DeploymentGetResult, int]:
+    """Fetch a provider deployment and sync local state."""
+    try:
+        provider_deployment = await deployment_adapter.get(
             user_id=user_id,
-            deployment_ids=deployment_ids,
-            attachments=attachments,
-            known_snapshot_ids=known_snapshots,
+            deployment_id=deployment.resource_key,
             db=db,
         )
+    except DeploymentNotFoundError:
+        logger.warning(
+            "Deployment %s (resource_key=%s) not found on provider — deleting stale row",
+            deployment.id,
+            deployment.resource_key,
+        )
+        try:
+            await delete_deployment_by_id(db, user_id=user_id, deployment_id=deployment.id)
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Failed to delete stale deployment row %s; returning 404 anyway",
+                deployment.id,
+                exc_info=True,
+            )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deployment not found.") from None
+    except DeploymentServiceError as exc:
+        raise HTTPException(
+            status_code=http_status_for_deployment_error(exc),
+            detail=exc.message,
+        ) from exc
 
-
-async def sync_flow_version_attachments(
-    *,
-    db: DbSession,
-    flow_id: UUID,
-    user_id: UUID,
-) -> None:
-    """Best-effort snapshot-level sync for all attachments of a flow's versions.
-
-    Groups attachments by provider account, resolves the adapter/mapper for
-    each, and prunes attachment rows whose ``provider_snapshot_id`` is no
-    longer recognised by the provider.  Errors for individual providers are
-    logged and skipped so that a single provider outage does not block the
-    flow version read path.
-    """
-    from collections import defaultdict
-
-    from langflow.api.v1.mappers.deployments.registry import get_deployment_mapper
-    from langflow.services.database.models.flow_version_deployment_attachment.crud import (
-        list_attachments_for_flow_with_provider_info,
+    provider_metadata = deployment_mapper.extract_metadata_for_get(provider_deployment)
+    deployment = await sync_deployment_display_metadata(
+        db,
+        deployment=deployment,
+        provider_metadata=provider_metadata,
+        user_id=user_id,
     )
-
-    rows = await list_attachments_for_flow_with_provider_info(db, user_id=user_id, flow_id=flow_id)
-    if not rows:
-        return
-
-    # Group attachments by (provider_account_id, provider_key).
-    grouped: dict[tuple[UUID, str], list[FlowVersionDeploymentAttachment]] = defaultdict(list)
-    for attachment, provider_account_id, provider_key in rows:
-        grouped[(provider_account_id, provider_key)].append(attachment)
-
-    for (provider_account_id, provider_key), attachments in grouped.items():
-        try:
-            deployment_adapter = get_deployment_adapter(provider_key)
-            deployment_mapper = get_deployment_mapper(provider_key)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Failed to resolve adapter/mapper for provider_key=%s during flow version sync; skipping",
-                provider_key,
-                exc_info=True,
-            )
-            continue
-
-        try:
-            with deployment_provider_scope(provider_account_id):
-                await sync_provider_attachment_snapshots(
-                    deployment_adapter=deployment_adapter,
-                    deployment_mapper=deployment_mapper,
-                    user_id=user_id,
-                    provider_id=provider_account_id,
-                    db=db,
-                    attachments=attachments,
-                )
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Snapshot-level sync failed for provider %s (flow %s); skipping",
-                provider_account_id,
-                flow_id,
-                exc_info=True,
-            )
+    attached_count = await sync_deployment_attachment_count_for_get(
+        deployment_mapper=deployment_mapper,
+        provider_deployment=provider_deployment,
+        deployment=deployment,
+        provider_key=provider_key,
+        user_id=user_id,
+        db=db,
+    )
+    return deployment, provider_deployment, attached_count
 
 
 async def list_deployments_synced(
@@ -889,43 +967,75 @@ async def list_deployments_synced(
     page: int,
     size: int,
     deployment_type: DeploymentType | None,
+    row_owner_id: UUID | None = None,
     flow_version_ids: list[UUID] | None = None,
     project_id: UUID | None = None,
-) -> tuple[list[tuple[Deployment, int, list[tuple[UUID, str | None]]]], int]:
+    allowed_ids: list[UUID] | None = None,
+    visibility_scope: ResourceVisibilityScope | None = None,
+) -> tuple[list[tuple[Deployment, int, list[tuple[UUID, str | None]]]], int, dict[str, dict[str, Any]]]:
     """Return a page of deployments, deleting any DB rows the provider doesn't recognise.
 
     Fetches DB rows in batches, sends each batch's resource keys to the
-    provider for validation, and deletes stale rows inline. The cursor does
-    not advance for deleted rows (deletion shifts subsequent offsets down).
+    provider for validation, deletes stale rows inline, and syncs
+    provider-owned display metadata for rows that still exist. The cursor
+    does not advance for deleted rows (deletion shifts subsequent offsets down).
+
+    ``user_id`` is the actor used for the owner-plus-visible database query.
+    ``row_owner_id`` is the provider-account owner namespace (credentials +
+    attachments); it defaults to the actor for owner-only callers. Shared
+    listing passes them separately so provider calls stay in the account
+    owner's namespace.
+
+    ``visibility_scope`` is the preferred DB-layer authorization prefilter;
+    ``allowed_ids`` remains its concrete-ID compatibility form. Both are
+    threaded into the page and count queries so pagination stays consistent.
+
+    Note that this helper deletes and writes to shared deployment resources
+    without any permission checks. In most cases that is unacceptable. It is
+    acceptable here because those writes synchronize provider state into
+    Langflow, not perform arbitrary actions on behalf of any user.
     """
+    provider_namespace_user_id = row_owner_id or user_id
     accepted: list[tuple[Deployment, int, list[tuple[UUID, str | None]]]] = []
+    accepted_deployment_ids: list[UUID] = []
+    provider_bindings: list[ProviderSnapshotBinding] = []
+    provider_data_by_resource_key: dict[str, dict[str, Any]] = {}
+    provider_metadata_by_resource_key: dict[str, dict[str, Any]] = {}
     cursor = page_offset(page, size)
-    guard = 0
-    while len(accepted) < size and guard < (size * 4 + 20):
-        guard += 1
+    max_sync_rounds = 2  # Initial pass + one refill pass.
+    for _ in range(max_sync_rounds):
+        if len(accepted) >= size:
+            break
         batch = await list_deployments_page(
             db,
             user_id=user_id,
+            row_owner_id=provider_namespace_user_id,
             deployment_provider_account_id=provider_id,
             offset=cursor,
             limit=size - len(accepted),
             flow_version_ids=flow_version_ids,
             project_id=project_id,
+            allowed_ids=allowed_ids,
+            visibility_scope=visibility_scope,
         )
         if not batch:
             break
 
-        known = await fetch_provider_resource_keys(
+        known, provider_view = await fetch_provider_resource_keys(
             deployment_adapter=deployment_adapter,
-            user_id=user_id,
+            user_id=provider_namespace_user_id,
             provider_id=provider_id,
             db=db,
             resource_keys=[row.resource_key for row, _, _ in batch],
             deployment_type=deployment_type,
         )
+        provider_bindings.extend(deployment_mapper.extract_snapshot_bindings(provider_view))
+        provider_data_by_resource_key.update(deployment_mapper.extract_list_item_provider_data(provider_view))
+        provider_metadata_by_resource_key.update(deployment_mapper.extract_metadata_for_list(provider_view))
 
         for row, attached_count, matched_flow_versions in batch:
             if row.resource_key not in known:
+                # Provider `known` is type-filtered; skip other local types instead of deleting as stale.
                 if deployment_type is not None and row.deployment_type != deployment_type:
                     cursor += 1
                     continue
@@ -935,35 +1045,50 @@ async def list_deployments_synced(
                     row.resource_key,
                     provider_id,
                 )
-                await delete_deployment_by_id(db, user_id=user_id, deployment_id=row.id)
+                await delete_deployment_by_id(db, user_id=row.user_id, deployment_id=row.id)
                 continue
             accepted.append((row, attached_count, matched_flow_versions))
+            accepted_deployment_ids.append(row.id)
             cursor += 1
 
-    # Phase 2: snapshot-level sync.
-    # Ask the mapper which attachment snapshot IDs are provider-verifiable,
-    # verify them in a single batched provider call, and delete stale rows.
-    # Best-effort — a provider outage should not block the list response.
+    # Phase 2: synchronize provider state into Langflow. These updates/deletes
+    # skip permission checks — acceptable only as provider→Langflow reconciliation,
+    # not as arbitrary user-driven writes (see docstring).
+    if accepted:
+        metadata_updates: list[DeploymentMetadataUpdate] = []
+        for row, _attached_count, _matched in accepted:
+            provider_metadata = provider_metadata_by_resource_key[row.resource_key]
+            metadata_updates.append(
+                DeploymentMetadataUpdate(
+                    langflow_db_row=row,
+                    **provider_metadata,
+                )
+            )
+        await update_deployment_metadata_batch(
+            db,
+            deployment_updates=metadata_updates,
+        )
+
+    # Remove stale local attachments based on provider bindings, then recount.
+    # Best-effort - provider or DB failures should not block the list response.
+    # Same sync-only rationale as phase 2 metadata (no permission checks).
     if accepted:
         try:
-            deployment_ids_for_sync = [row.id for row, _count, _matched in accepted]
-            all_attachments = await list_attachments_by_deployment_ids(
-                db, user_id=user_id, deployment_ids=deployment_ids_for_sync
+            async with db.begin_nested():
+                await delete_unbound_attachments(
+                    db,
+                    user_id=provider_namespace_user_id,
+                    provider_account_id=provider_id,
+                    deployment_ids=accepted_deployment_ids,
+                    bindings=provider_bindings,
+                )
+
+            corrected_counts = await count_attachments_by_deployment_ids(
+                db,
+                user_id=provider_namespace_user_id,
+                deployment_ids=accepted_deployment_ids,
             )
-            corrected_counts = await sync_provider_attachment_snapshots(
-                deployment_adapter=deployment_adapter,
-                deployment_mapper=deployment_mapper,
-                user_id=user_id,
-                provider_id=provider_id,
-                db=db,
-                attachments=all_attachments,
-                deployment_ids=deployment_ids_for_sync,
-            )
-            if corrected_counts is not None:
-                accepted = [(row, corrected_counts[row.id], matched) for row, _attached_count, matched in accepted]
-            # else: no attachments carry a provider-verifiable snapshot ID,
-            # so there is nothing to check against the provider. The
-            # original attached_count from the DB is kept as-is.
+            accepted = [(row, corrected_counts[row.id], matched) for row, _attached_count, matched in accepted]
         except Exception:  # noqa: BLE001
             logger.warning(
                 "Snapshot-level sync failed for list_deployments_synced; returning unverified attachment counts",
@@ -973,17 +1098,19 @@ async def list_deployments_synced(
     total = await count_deployments_by_provider(
         db,
         user_id=user_id,
+        row_owner_id=provider_namespace_user_id,
         deployment_provider_account_id=provider_id,
         flow_version_ids=flow_version_ids,
         project_id=project_id,
+        allowed_ids=allowed_ids,
+        visibility_scope=visibility_scope,
     )
-    return accepted, total
+    return accepted, total, provider_data_by_resource_key
 
 
 async def list_deployment_flow_versions_synced(
     *,
     deployment_adapter: DeploymentServiceProtocol,
-    deployment_mapper: BaseDeploymentMapper,
     user_id: UUID,
     provider_id: UUID,
     deployment_id: UUID,
@@ -1005,7 +1132,8 @@ async def list_deployment_flow_versions_synced(
         flow_ids=flow_ids,
     )
     snapshot_result: SnapshotListResult | None = None
-    snapshot_ids = list(dict.fromkeys(deployment_mapper.util_snapshot_ids_to_verify(attachments)))
+    verified_snapshot_ids = extract_verified_snapshot_ids(attachments)
+    snapshot_ids = list(dict.fromkeys(verified_snapshot_ids))
     if snapshot_ids:
         try:
             snapshot_result = await deployment_adapter.list_snapshots(
@@ -1013,24 +1141,24 @@ async def list_deployment_flow_versions_synced(
                 db=db,
                 params=SnapshotListParams(snapshot_ids=snapshot_ids),
             )
-            known_snapshot_ids = {str(item.id) for item in snapshot_result.snapshots if item.id}
+            known_snapshot_ids = extract_verified_provider_snapshot_ids(snapshot_result)
 
             async with db.begin_nested():
                 await sync_attachment_snapshot_ids(
                     user_id=user_id,
-                    deployment_ids=[deployment_id],
                     attachments=attachments,
                     known_snapshot_ids=known_snapshot_ids,
                     db=db,
                 )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             snapshot_result = None
             logger.warning(
                 "Snapshot-level sync failed while listing deployment flow versions for deployment %s "
-                "(provider %s); "
+                "(provider %s): %s; "
                 "returning DB rows without provider enrichment",
                 deployment_id,
                 provider_id,
+                exc,
                 exc_info=True,
             )
 
@@ -1063,12 +1191,17 @@ async def attach_flow_versions(
         return
 
     for flow_version_id in flow_version_ids:
+        snapshot_id = require_non_empty(
+            (snapshot_id_by_flow_version_id or {}).get(flow_version_id),
+            "Missing provider snapshot binding for flow version "
+            f"{flow_version_id} during deployment attachment creation.",
+        )
         await create_deployment_attachment(
             db,
             user_id=user_id,
             flow_version_id=flow_version_id,
             deployment_id=deployment_row_id,
-            provider_snapshot_id=(snapshot_id_by_flow_version_id or {}).get(flow_version_id),
+            provider_snapshot_id=snapshot_id,
         )
 
 

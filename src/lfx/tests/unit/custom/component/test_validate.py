@@ -2,14 +2,34 @@ import ast
 from textwrap import dedent
 
 import pytest
+from lfx.custom.eval import eval_custom_component_code
 from lfx.custom.validate import (
     _get_module_fallbacks,
     _resolve_attribute,
     create_class,
     create_function,
     execute_function,
+    extract_class_name,
     prepare_global_scope,
 )
+
+
+@pytest.mark.asyncio
+async def test_eval_custom_component_code_supports_module_level_async_helpers():
+    code = dedent("""
+from lfx.custom import Component
+
+async def async_helper():
+    return "async helper result"
+
+class AsyncHelperComponent(Component):
+    async def run(self):
+        return await async_helper()
+    """)
+
+    component_class = eval_custom_component_code(code)
+
+    assert await component_class().run() == "async helper result"
 
 
 def test_importing_langflow_module_in_lfx():
@@ -37,6 +57,34 @@ class TestLoggingComponent(Component):
     """)
     result = create_class(code, "TestLoggingComponent")
     assert result.__name__ == "TestLoggingComponent"
+
+
+def test_create_class_future_annotations_with_type_checking():
+    """Regression test for issue #12776.
+
+     `from __future__ import annotations` must act as a compiler directive so that TYPE_CHECKING-only
+    imports don't raise NameError at classdefinition time.
+    """
+    code = dedent("""
+from __future__ import annotations
+from typing import TYPE_CHECKING
+from langflow.custom import Component
+
+if TYPE_CHECKING:
+    from typing import List
+
+class TypeCheckingComponent(Component):
+    display_name = "Test"
+
+    def build(self, value: List[str]) -> str:
+        return str(value)
+    """)
+    result = create_class(code, "TypeCheckingComponent")
+    assert result.__name__ == "TypeCheckingComponent"
+    # With PEP 563 active, annotations should be stored as strings rather than evaluated
+    hints = result.build.__annotations__
+    assert hints.get("value") == "List[str]"
+    assert hints.get("return") == "str"
 
 
 def test_execute_function_supports_aliased_dotted_imports():
@@ -95,6 +143,38 @@ def to_url(path):
 
     assert "urllib" in scope
     assert scope["urllib"].request.pathname2url("folder name/file.txt") == "folder%20name/file.txt"
+
+
+def test_prepare_global_scope_supports_aliased_from_imports():
+    """Regression test: `from X import Y as Z` must bind Z in scope, not Y."""
+    module = ast.parse(
+        dedent("""
+from urllib.request import pathname2url as to_url_path
+
+def to_url(path):
+    return to_url_path(path)
+""")
+    )
+    scope = prepare_global_scope(module)
+
+    assert "to_url_path" in scope
+    assert "pathname2url" not in scope
+    assert scope["to_url_path"]("folder name/file.txt") == "folder%20name/file.txt"
+
+
+def test_create_class_supports_aliased_from_imports():
+    """End-to-end: a component using `from X import Y as Z` should load and Z is usable."""
+    code = dedent("""
+from urllib.request import pathname2url as to_url_path
+from lfx.custom import Component
+
+class AliasedImportComponent(Component):
+    def to_url(self, path):
+        return to_url_path(path)
+""")
+    cls = create_class(code, "AliasedImportComponent")
+    assert cls.__name__ == "AliasedImportComponent"
+    assert cls().to_url("folder name/file.txt") == "folder%20name/file.txt"
 
 
 # ---------------------------------------------------------------------------
@@ -441,3 +521,77 @@ class Comp(Component):
         """)
         result = create_class(code, "Comp")
         assert result.__name__ == "Comp"
+
+
+class TestExtractClassName:
+    """The class name lookup is cached per exact source text."""
+
+    SOURCE = """\
+from lfx.custom import Component
+
+class Helper:
+    pass
+
+class Greeter(Component):
+    pass
+"""
+
+    def setup_method(self):
+        extract_class_name.cache_clear()
+
+    def teardown_method(self):
+        extract_class_name.cache_clear()
+
+    def test_name_is_extracted_and_cached(self):
+        first = extract_class_name(self.SOURCE)
+        second = extract_class_name(self.SOURCE)
+
+        assert first == "Greeter"
+        assert second is first
+        assert extract_class_name.cache_info().hits == 1
+
+    def test_modified_source_is_parsed_again(self):
+        extract_class_name(self.SOURCE)
+        modified = self.SOURCE.replace("class Greeter(Component)", "class Farewell(Component)")
+
+        assert extract_class_name(modified) == "Farewell"
+
+    def test_cache_capacity_and_lru_eviction(self):
+        capacity = 128
+        sources = [self.SOURCE.replace("Greeter", f"Component{i}") for i in range(capacity + 1)]
+        for i, source in enumerate(sources[:-1]):
+            assert extract_class_name(source) == f"Component{i}"
+
+        info = extract_class_name.cache_info()
+        assert info.maxsize == capacity
+        assert info.currsize == capacity
+        assert info.misses == capacity
+
+        # Refresh the oldest entry so the second entry becomes least recently used.
+        assert extract_class_name(sources[0]) == "Component0"
+        assert extract_class_name(sources[-1]) == f"Component{capacity}"
+        assert extract_class_name.cache_info().currsize == capacity
+        assert extract_class_name.cache_info().misses == capacity + 1
+
+        # The refreshed entry and newest entry are still hits after overflowing the cache.
+        assert extract_class_name(sources[0]) == "Component0"
+        assert extract_class_name(sources[-1]) == f"Component{capacity}"
+        assert extract_class_name.cache_info().hits == 3
+        assert extract_class_name.cache_info().misses == capacity + 1
+
+        # The evicted entry is parsed again without growing the cache.
+        assert extract_class_name(sources[1]) == "Component1"
+        assert extract_class_name.cache_info().misses == capacity + 2
+        assert extract_class_name.cache_info().currsize == capacity
+
+    @pytest.mark.parametrize(
+        ("code", "error"),
+        [("def broken(:\n", ValueError), ("class Helper:\n    pass\n", TypeError)],
+    )
+    def test_errors_are_raised_on_every_call(self, code, error):
+        for _ in range(2):
+            with pytest.raises(error):
+                extract_class_name(code)
+
+        assert extract_class_name.cache_info().misses == 2
+        assert extract_class_name.cache_info().currsize == 0

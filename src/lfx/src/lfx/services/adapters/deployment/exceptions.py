@@ -246,7 +246,7 @@ def http_status_for_deployment_error(exc: DeploymentServiceError) -> int:
     if isinstance(exc, InvalidDeploymentTypeError):
         return status.HTTP_400_BAD_REQUEST
     if isinstance(exc, InvalidContentError):
-        return status.HTTP_422_UNPROCESSABLE_ENTITY
+        return status.HTTP_422_UNPROCESSABLE_CONTENT
     if isinstance(exc, DeploymentNotFoundError):
         return status.HTTP_404_NOT_FOUND
     if isinstance(exc, ResourceNotFoundError):
@@ -307,7 +307,7 @@ def raise_as_deployment_error(
         raise InvalidDeploymentOperationError(message=message, cause=cause) from cause
     if status_code == status.HTTP_405_METHOD_NOT_ALLOWED:
         raise InvalidDeploymentOperationError(message=message, cause=cause) from cause
-    if status_code == status.HTTP_413_REQUEST_ENTITY_TOO_LARGE:
+    if status_code == status.HTTP_413_CONTENT_TOO_LARGE:
         raise InvalidContentError(message=message, cause=cause) from cause
     if status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE:
         raise InvalidContentError(message=message, cause=cause) from cause

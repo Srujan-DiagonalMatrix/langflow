@@ -9,12 +9,13 @@ import orjson
 import pytest
 from httpx import AsyncClient
 from langflow.api.v1.schemas import FlowListCreate, ResultDataResponse
-from langflow.initial_setup.setup import load_starter_projects
+from langflow.initial_setup.setup import filter_starter_projects_by_available_components, load_starter_projects
+from langflow.interface.components import get_and_cache_all_types_dict
 from langflow.services.database.models.base import orjson_dumps
 from langflow.services.database.models.flow import Flow, FlowCreate, FlowUpdate
 from langflow.services.database.models.folder.model import FolderCreate
 from langflow.services.database.utils import session_getter
-from langflow.services.deps import get_db_service
+from langflow.services.deps import get_db_service, get_settings_service
 from lfx.graph.utils import log_transaction, log_vertex_build
 
 
@@ -351,7 +352,7 @@ async def test_delete_folder_with_flows_with_transaction_and_build(client: Async
     assert response.status_code == 201, f"Expected status code 201, but got {response.status_code}"
 
     created_folder = response.json()
-    folder_id = created_folder["id"]
+    folder_id = UUID(created_folder["id"])
 
     # Create ten flows
     number_of_flows = 10
@@ -359,7 +360,7 @@ async def test_delete_folder_with_flows_with_transaction_and_build(client: Async
     flow_ids = []
     for flow in flows:
         flow.folder_id = folder_id
-        response = await client.post("api/v1/flows/", json=flow.model_dump(), headers=logged_in_headers)
+        response = await client.post("api/v1/flows/", json=flow.model_dump(mode="json"), headers=logged_in_headers)
         assert response.status_code == 201
         flow_ids.append(response.json()["id"])
 
@@ -423,7 +424,7 @@ async def test_get_flows_from_folder_pagination(client: AsyncClient, logged_in_h
     assert response.status_code == 201, f"Expected status code 201, but got {response.status_code}"
 
     created_folder = response.json()
-    folder_id = created_folder["id"]
+    folder_id = UUID(created_folder["id"])
 
     response = await client.get(
         f"api/v1/projects/{folder_id}", headers=logged_in_headers, params={"page": 1, "size": 50}
@@ -491,6 +492,41 @@ async def test_create_flows(client: AsyncClient, json_flow: str, logged_in_heade
 
 
 @pytest.mark.usefixtures("session")
+async def test_create_flows_duplicate_name_returns_clean_409(client: AsyncClient, json_flow: str, logged_in_headers):
+    """A (user_id, name) collision in the batch endpoint must surface as a clean 409.
+
+    Regression: the duplicate INSERT used to reach ``session.flush()`` unhandled, leaking the raw
+    SQL statement and bound parameters and — un-rolled-back on SQLite — pinning the write lock so
+    the next writer busy-waited ``busy_timeout`` before "database is locked". The endpoint now rolls
+    back and maps the violation, so the error is fast and the session stays usable.
+    """
+    flow = orjson.loads(json_flow)
+    data = flow["data"]
+    taken_name = str(uuid4())
+
+    # Seed the name once.
+    seed = FlowListCreate(flows=[FlowCreate(name=taken_name, description="seed", data=data)])
+    seed_response = await client.post("api/v1/flows/batch/", json=seed.dict(), headers=logged_in_headers)
+    assert seed_response.status_code == 201
+
+    # Re-inserting the same name collides on UNIQUE(user_id, name).
+    dup = FlowListCreate(flows=[FlowCreate(name=taken_name, description="dup", data=data)])
+    dup_response = await client.post("api/v1/flows/batch/", json=dup.dict(), headers=logged_in_headers)
+    assert dup_response.status_code == 409
+    assert dup_response.json()["detail"] == "Name must be unique"
+    # No SQLAlchemy statement / bound parameters / driver hint may leak to the client.
+    body = dup_response.text.lower()
+    assert "insert into" not in body
+    assert "sqlalche.me" not in body
+    assert "user_id" not in body
+
+    # The session was rolled back (lock released), so a fresh write still succeeds immediately.
+    follow_up = FlowListCreate(flows=[FlowCreate(name=str(uuid4()), description="after", data=data)])
+    follow_up_response = await client.post("api/v1/flows/batch/", json=follow_up.dict(), headers=logged_in_headers)
+    assert follow_up_response.status_code == 201
+
+
+@pytest.mark.usefixtures("session")
 async def test_upload_file(client: AsyncClient, json_flow: str, logged_in_headers):
     flow = orjson.loads(json_flow)
     data = flow["data"]
@@ -520,6 +556,45 @@ async def test_upload_file(client: AsyncClient, json_flow: str, logged_in_header
     assert response_data[1]["name"] == flow_2_unique_name
     assert response_data[1]["description"] == "description"
     assert response_data[1]["data"] == data
+
+
+@pytest.mark.usefixtures("session")
+async def test_upload_file_flows_not_a_list_returns_422(client: AsyncClient, logged_in_headers):
+    """Regression: { "flows": <non-list> } must return 422, not 500."""
+    file_contents = orjson.dumps({"flows": "oops"})
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("bad.json", file_contents, "application/json")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 422
+    assert "flows" in response.json()["detail"].lower()
+
+
+@pytest.mark.usefixtures("session")
+async def test_upload_file_flows_item_not_a_dict_returns_422(client: AsyncClient, logged_in_headers):
+    """Regression: { "flows": [1] } must return 422, not 500."""
+    file_contents = orjson.dumps({"flows": [1]})
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("bad.json", file_contents, "application/json")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 422
+    assert "flows" in response.json()["detail"].lower()
+
+
+@pytest.mark.usefixtures("session")
+async def test_upload_file_flows_mixed_items_returns_422(client: AsyncClient, logged_in_headers):
+    """Regression: { "flows": [{}, 42] } must return 422 at the bad item."""
+    file_contents = orjson.dumps({"flows": [{}, 42]})
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("bad.json", file_contents, "application/json")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 422
+    assert "flows[1]" in response.json()["detail"]
 
 
 @pytest.mark.usefixtures("session")
@@ -562,7 +637,52 @@ async def test_download_file(
     # Check response data
     # Since the endpoint now returns a zip file, we need to check the content type and the filename in the headers
     assert response.headers["Content-Type"] == "application/x-zip-compressed"
-    assert "attachment; filename=" in response.headers["Content-Disposition"]
+    content_disposition = response.headers["Content-Disposition"]
+    assert "attachment" in content_disposition
+    assert 'filename="' in content_disposition
+    assert "filename*=UTF-8''" in content_disposition
+
+
+@pytest.mark.usefixtures("session")
+async def test_download_flows_content_disposition_dual_param(client: AsyncClient, logged_in_headers):
+    """Downloading multiple flows must produce a dual-param RFC 5987 Content-Disposition header.
+
+    The ZIP filename is always timestamp-based (pure ASCII). This test verifies
+    that both the legacy 'filename=' param and the RFC 5987 'filename*=' param
+    are present and well-formed, as required for compatibility with both old
+    and new HTTP clients.
+    """
+    from urllib.parse import unquote
+
+    # Create two flows (names don't affect the ZIP filename, which is timestamp-based)
+    chinese_names = ["龙流程", "测试下载"]
+    flow_ids = []
+    for name in chinese_names:
+        create_resp = await client.post(
+            "api/v1/flows/",
+            json={"name": name, "description": "", "data": {}},
+            headers=logged_in_headers,
+        )
+        assert create_resp.status_code == 201
+        flow_ids.append(create_resp.json()["id"])
+
+    download_response = await client.post(
+        "api/v1/flows/download/",
+        data=json.dumps(flow_ids),
+        headers={**logged_in_headers, "Content-Type": "application/json"},
+    )
+    assert download_response.status_code == 200
+    assert download_response.headers["Content-Type"] == "application/x-zip-compressed"
+
+    content_disposition = download_response.headers["Content-Disposition"]
+    # Must include both params: ASCII fallback and RFC 5987
+    assert "attachment" in content_disposition
+    assert 'filename="' in content_disposition
+    assert "filename*=UTF-8''" in content_disposition
+    # The RFC 5987 value must decode to a .zip filename
+    rfc5987_value = content_disposition.split("filename*=UTF-8''")[-1].split(";")[0].strip()
+    decoded = unquote(rfc5987_value)
+    assert decoded.endswith(".zip")
 
 
 @pytest.mark.usefixtures("session")
@@ -867,6 +987,117 @@ async def test_upload_zip_with_mixed_valid_invalid(client: AsyncClient, json_flo
 
 
 @pytest.mark.usefixtures("session")
+async def test_upload_zip_exceeding_aggregate_size_limit(
+    client: AsyncClient, json_flow: str, logged_in_headers, monkeypatch
+):
+    """Entries individually under the per-entry limit but over the aggregate limit → 400."""
+    import langflow.api.utils.zip_utils as zip_utils_mod
+
+    flow = orjson.loads(json_flow)
+    data = flow["data"]
+    small_flow = {"name": "small_flow", "data": {"nodes": [], "edges": []}}
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as zf:
+        zf.writestr("small.json", json.dumps(small_flow))
+        zf.writestr("big_1.json", json.dumps({"name": "big_1", "data": data}))
+        zf.writestr("big_2.json", json.dumps({"name": "big_2", "data": data}))
+
+    # Allow each entry individually but cap the aggregate below their combined size
+    with zipfile.ZipFile(io.BytesIO(zip_buffer.getvalue()), "r") as zf:
+        sizes = {info.filename: info.file_size for info in zf.infolist()}
+    per_entry_limit = max(sizes.values()) + 1
+    aggregate_limit = sum(sizes.values()) - 1
+    monkeypatch.setattr(zip_utils_mod, "MAX_ENTRY_UNCOMPRESSED_BYTES", per_entry_limit)
+    monkeypatch.setattr(zip_utils_mod, "MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES", aggregate_limit)
+
+    zip_buffer.seek(0)
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("aggregate.zip", zip_buffer.getvalue(), "application/zip")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 400
+    assert "aggregate limit" in response.json()["detail"]
+
+
+@pytest.mark.usefixtures("session")
+async def test_upload_zip_skipped_entries_not_counted_against_aggregate(
+    client: AsyncClient, json_flow: str, logged_in_headers, monkeypatch
+):
+    """Entries skipped for the per-entry limit are never read, so they don't count against the aggregate."""
+    import langflow.api.utils.zip_utils as zip_utils_mod
+
+    flow = orjson.loads(json_flow)
+    data = flow["data"]
+    small_flow = {"name": "small_flow", "data": {"nodes": [], "edges": []}}
+    big_flow = {"name": "big_flow", "data": data}
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as zf:
+        zf.writestr("small.json", json.dumps(small_flow))
+        zf.writestr("big.json", json.dumps(big_flow))
+
+    # Per-entry limit between the two entry sizes; aggregate limit above the
+    # small entry but below the sum of both declared sizes.
+    with zipfile.ZipFile(io.BytesIO(zip_buffer.getvalue()), "r") as zf:
+        sizes = {info.filename: info.file_size for info in zf.infolist()}
+    per_entry_limit = (sizes["small.json"] + sizes["big.json"]) // 2
+    monkeypatch.setattr(zip_utils_mod, "MAX_ENTRY_UNCOMPRESSED_BYTES", per_entry_limit)
+    monkeypatch.setattr(zip_utils_mod, "MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES", sizes["small.json"] + 1)
+
+    zip_buffer.seek(0)
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("skipped.zip", zip_buffer.getvalue(), "application/zip")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 201
+    response_data = response.json()
+    assert len(response_data) == 1
+    assert response_data[0]["name"] == "small_flow"
+
+
+@pytest.mark.usefixtures("session")
+async def test_upload_zip_with_duplicate_filename(client: AsyncClient, json_flow: str, logged_in_headers, monkeypatch):
+    """Duplicate filenames: each entry must be read by its own ZipInfo.
+
+    A filename-based read resolves to the last entry with that name, so an
+    oversized duplicate behind a small first entry would be fully decompressed
+    before any size check. The oversized duplicate must be skipped by its own
+    declared size while the small first entry still imports.
+    """
+    import langflow.api.utils.zip_utils as zip_utils_mod
+
+    flow = orjson.loads(json_flow)
+    data = flow["data"]
+    small_flow = {"name": "dup_small", "data": {"nodes": [], "edges": []}}
+    big_flow = {"name": "dup_big", "data": data}
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as zf:
+        zf.writestr("dup.json", json.dumps(small_flow))
+        zf.writestr("dup.json", json.dumps(big_flow))
+
+    with zipfile.ZipFile(io.BytesIO(zip_buffer.getvalue()), "r") as zf:
+        sizes = [info.file_size for info in zf.infolist()]
+    small_size, big_size = sizes
+    assert small_size < big_size
+    monkeypatch.setattr(zip_utils_mod, "MAX_ENTRY_UNCOMPRESSED_BYTES", (small_size + big_size) // 2)
+
+    zip_buffer.seek(0)
+    response = await client.post(
+        "api/v1/flows/upload/",
+        files={"file": ("duplicates.zip", zip_buffer.getvalue(), "application/zip")},
+        headers=logged_in_headers,
+    )
+    assert response.status_code == 201
+    response_data = response.json()
+    assert len(response_data) == 1
+    assert response_data[0]["name"] == "dup_small"
+
+
+@pytest.mark.usefixtures("session")
 async def test_upload_zip_to_projects_filename_none(client: AsyncClient, json_flow: str, logged_in_headers):
     """When filename has no stem (e.g. '.zip'), the project name defaults to 'Imported Project'."""
     flow = orjson.loads(json_flow)
@@ -981,9 +1212,11 @@ async def test_download_project_zip_sanitizes_flow_names(client: AsyncClient, js
 @pytest.mark.usefixtures("session")
 async def test_upload_bad_zip_file_returns_400(client: AsyncClient, logged_in_headers):
     """Uploading a corrupt/invalid ZIP file returns 400 with a descriptive error."""
-    # Build a payload that passes zipfile.is_zipfile() but fails ZipFile() construction.
-    # We keep only the end-of-central-directory record (last 22 bytes of a real ZIP)
-    # prepended with garbage, so the EOCD signature is found but the central directory is invalid.
+    # Payload with an EOCD signature prepended by garbage. Python 3.10-3.13 treat
+    # this as a ZIP and fail in ZipFile() construction ("not a valid ZIP archive");
+    # Python 3.14's stricter zipfile.is_zipfile() rejects it and the route falls
+    # through to the JSON branch ("Invalid JSON file"). Both paths return 400 with
+    # a descriptive detail, which is the user-facing contract under test.
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("dummy.json", '{"name":"x"}')
@@ -997,7 +1230,8 @@ async def test_upload_bad_zip_file_returns_400(client: AsyncClient, logged_in_he
         headers=logged_in_headers,
     )
     assert response.status_code == 400
-    assert "not a valid ZIP" in response.json()["detail"]
+    detail = response.json()["detail"]
+    assert "not a valid ZIP" in detail or "Invalid JSON file" in detail
 
 
 @pytest.mark.usefixtures("session")
@@ -1111,6 +1345,7 @@ async def test_get_nonexistent_flow(client: AsyncClient, logged_in_headers):
 
 @pytest.mark.usefixtures("active_user")
 async def test_update_flow_idempotency(client: AsyncClient, json_flow: str, logged_in_headers):
+    """Repeating an upsert preserves flow content while its write timestamp may advance."""
     flow_data = orjson.loads(json_flow)
     data = flow_data["data"]
     flow_data = FlowCreate(name="Test Flow", description="description", data=data)
@@ -1119,7 +1354,12 @@ async def test_update_flow_idempotency(client: AsyncClient, json_flow: str, logg
     updated_flow = FlowCreate(name="Updated Flow", description="description", data=data)
     response1 = await client.put(f"api/v1/flows/{flow_id}", json=updated_flow.model_dump(), headers=logged_in_headers)
     response2 = await client.put(f"api/v1/flows/{flow_id}", json=updated_flow.model_dump(), headers=logged_in_headers)
-    assert response1.json() == response2.json()
+    assert response1.status_code == response2.status_code == 200
+    first, second = response1.json(), response2.json()
+    first_updated_at = datetime.fromisoformat(first.pop("updated_at"))
+    second_updated_at = datetime.fromisoformat(second.pop("updated_at"))
+    assert second_updated_at >= first_updated_at
+    assert first == second
 
 
 @pytest.mark.usefixtures("active_user")
@@ -1147,8 +1387,13 @@ async def test_delete_nonexistent_flow(client: AsyncClient, logged_in_headers):
 async def test_read_only_starter_projects(client: AsyncClient, logged_in_headers):
     response = await client.get("api/v1/flows/basic_examples/", headers=logged_in_headers)
     starter_projects = await load_starter_projects()
+    all_types_dict = await get_and_cache_all_types_dict(get_settings_service())
+    available_starter_projects = filter_starter_projects_by_available_components(starter_projects, all_types_dict)
+
     assert response.status_code == 200
-    assert len(response.json()) == len(starter_projects)
+    assert sorted(project["name"] for project in response.json()) == sorted(
+        project["name"] for _, project in available_starter_projects
+    )
 
 
 async def test_sqlite_pragmas():
@@ -1244,14 +1489,14 @@ async def test_read_folder_with_flows(client: AsyncClient, json_flow: str, logge
     response = await client.post("api/v1/projects/", json=project.model_dump(), headers=logged_in_headers)
     assert response.status_code == 201
     created_folder = response.json()
-    folder_id = created_folder["id"]
+    folder_id = UUID(created_folder["id"])
 
     # Create a flow in the project
     flow_data = orjson.loads(json_flow)
     data = flow_data["data"]
     flow = FlowCreate(name=flow_name, description="description", data=data)
     flow.folder_id = folder_id
-    response = await client.post("api/v1/flows/", json=flow.model_dump(), headers=logged_in_headers)
+    response = await client.post("api/v1/flows/", json=flow.model_dump(mode="json"), headers=logged_in_headers)
     assert response.status_code == 201
 
     # Read the project with flows
@@ -1280,7 +1525,7 @@ async def test_read_folder_with_search(client: AsyncClient, json_flow: str, logg
     response = await client.post("api/v1/projects/", json=project.model_dump(), headers=logged_in_headers)
     assert response.status_code == 201
     created_folder = response.json()
-    folder_id = created_folder["id"]
+    folder_id = UUID(created_folder["id"])
 
     # Create two flows in the project
     flow_data = orjson.loads(json_flow)
@@ -1295,8 +1540,8 @@ async def test_read_folder_with_search(client: AsyncClient, json_flow: str, logg
     )
     flow1.folder_id = folder_id
     flow2.folder_id = folder_id
-    await client.post("api/v1/flows/", json=flow1.model_dump(), headers=logged_in_headers)
-    await client.post("api/v1/flows/", json=flow2.model_dump(), headers=logged_in_headers)
+    await client.post("api/v1/flows/", json=flow1.model_dump(mode="json"), headers=logged_in_headers)
+    await client.post("api/v1/flows/", json=flow2.model_dump(mode="json"), headers=logged_in_headers)
 
     # Read the project with search
     response = await client.get(
@@ -1316,7 +1561,7 @@ async def test_read_folder_with_component_filter(client: AsyncClient, json_flow:
     response = await client.post("api/v1/projects/", json=project.model_dump(), headers=logged_in_headers)
     assert response.status_code == 201
     created_folder = response.json()
-    folder_id = created_folder["id"]
+    folder_id = UUID(created_folder["id"])
 
     # Create a component flow in the project
     flow_data = orjson.loads(json_flow)
@@ -1329,7 +1574,7 @@ async def test_read_folder_with_component_filter(client: AsyncClient, json_flow:
         is_component=True,
     )
     component_flow.folder_id = folder_id
-    await client.post("api/v1/flows/", json=component_flow.model_dump(), headers=logged_in_headers)
+    await client.post("api/v1/flows/", json=component_flow.model_dump(mode="json"), headers=logged_in_headers)
 
     # Read the project with component filter
     response = await client.get(

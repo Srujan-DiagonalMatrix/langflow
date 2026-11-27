@@ -39,6 +39,51 @@ def _snake_to_camel(name: str) -> str:
     return leading + camel + trailing
 
 
+def _safe_field_name(name: str, used: set[str], reserved: set[str] | None = None) -> str:
+    """Return a Pydantic-safe field name for a JSON Schema property name.
+
+    Pydantic reserves leading-underscore names for private attributes, so a
+    property such as Glean's ``_user_goal`` (a legal JSON Schema name) makes
+    ``create_model`` raise ``NameError``. Strip the leading underscores and
+    de-duplicate deterministically; the original wire name is kept reachable
+    through ``validation_alias``.
+
+    ``reserved`` lists every wire property name of this object. When stripping
+    the leading underscore would collide with another property's wire name
+    (``_foo`` sanitized to ``foo`` while ``foo`` is also a real property), the
+    candidate is shifted so the sanitized field name cannot capture input
+    intended for the other property.
+    """
+    base = name.lstrip("_") or "field"
+    candidate = base
+    i = 1
+    while candidate in used or (reserved is not None and candidate in reserved and candidate != name):
+        candidate = f"{base}_{i}"
+        i += 1
+    used.add(candidate)
+    return candidate
+
+
+def _alias_choices(safe_name: str, wire_name: str, reserved_names: set[str]) -> AliasChoices:
+    """Build validation aliases: safe field name first, then wire and camelCase.
+
+    The safe name must stay first: it is the name the UI and the LLM-facing JSON
+    schema use. It can never shadow a sibling property, because
+    ``_safe_field_name`` already skips any candidate that is another property's
+    wire name (``_foo`` next to ``foo`` becomes ``foo_1``).
+    A camelCase alias is included only when it cannot shadow a sibling's wire
+    name or sanitized field name.
+    """
+    aliases = [safe_name]
+    if safe_name != wire_name:
+        aliases.append(wire_name)
+    if "_" in wire_name:
+        camel_case_name = _snake_to_camel(wire_name)
+        if camel_case_name not in reserved_names and camel_case_name not in aliases:
+            aliases.append(camel_case_name)
+    return AliasChoices(*aliases)
+
+
 def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseModel]:
     """Dynamically build a Pydantic model from a JSON schema (with $defs).
 
@@ -52,6 +97,16 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
     model_cache: dict[str, type[BaseModel]] = {}
     # Tracks $def names currently being built to detect self-referential schemas
     building: set[str] = set()
+    # Monotonic counter for anonymous nested-object models. Using len(model_cache)
+    # is unsafe during recursive descent because the cache is populated only after
+    # a build completes, causing concurrent in-progress models to collide on the
+    # same name and falsely trigger the self-reference guard.
+    anon_counter: list[int] = [0]
+
+    def _next_anon_name() -> str:
+        n = anon_counter[0]
+        anon_counter[0] += 1
+        return f"AnonModel{n}"
 
     def resolve_ref(s: dict[str, Any] | None) -> dict[str, Any]:
         """Follow a $ref chain until you land on a real subschema."""
@@ -74,6 +129,10 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
         """Map a JSON Schema subschema to a Python type (possibly nested)."""
         if s is None:
             return None
+        # Preserve the original subschema so we can detect when an object was
+        # reached via a named $ref and route it through _build_model's $ref branch
+        # for stable naming and cache reuse.
+        original = s
         s = resolve_ref(s)
 
         if "anyOf" in s:
@@ -84,6 +143,11 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
             if len(subtypes) == NULLABLE_TYPE_LENGTH and "null" in subtypes:
                 # Get the non-null type
                 non_null_type = next(t for t in subtypes if t != "null")
+                # Keep the item type for nullable arrays (e.g. list[str] | None);
+                # a bare `list` produces `items: {}`, which Gemini rejects.
+                if non_null_type == "array":
+                    arr = next(sub for sub in s["anyOf"] if isinstance(sub, dict) and sub.get("type") == "array")
+                    return list[parse_type(arr.get("items", {}))] | None
                 # Map it to Python type
                 if isinstance(non_null_type, str):
                     return {
@@ -108,6 +172,10 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
             # JSON Schema: "type": ["string", "null"] for nullable
             non_null = [x for x in t if x != "null" and isinstance(x, str)]
             if non_null:
+                if non_null[0] == "array":
+                    # Same as above for the "type": ["array", "null"] form
+                    item_type: Any = parse_type(s.get("items", {}))
+                    return list[item_type] | None if "null" in t else list[item_type]
                 prim = {
                     "string": str,
                     "integer": int,
@@ -128,8 +196,12 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
             # This preserves nested dictionaries (fixes issue #9881)
             if not s.get("properties"):
                 return dict[str, Any]
-            # Inline object with defined properties ⇒ nested model
-            return _build_model(f"AnonModel{len(model_cache)}", s)
+            # If the object was reached via a named $ref, pass the original $ref-bearing
+            # subschema so _build_model uses its $ref branch (stable name, cache reuse).
+            if isinstance(original, dict) and "$ref" in original:
+                return _build_model(_next_anon_name(), original)
+            # Inline object with defined properties ⇒ anonymous nested model
+            return _build_model(_next_anon_name(), s)
 
         # primitive fallback
         return {
@@ -143,12 +215,16 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
 
     def _build_model(name: str, subschema: dict[str, Any]) -> type[BaseModel]:
         """Create (or fetch) a BaseModel subclass for the given object schema."""
-        # If this came via a named $ref, use that name
+        # If this came via a named $ref, use that name. The recursive _build_model
+        # call below handles `building` tracking and cache population itself, so we
+        # must NOT pre-add `refname` to `building` here — doing so would cause the
+        # recursive call to falsely see itself as self-referential and fall back to
+        # dict on the very first visit of a non-recursive def.
         if "$ref" in subschema:
             refname = subschema["$ref"].split("/")[-1]
             if refname in model_cache:
                 return model_cache[refname]
-            # Self-referential: this $ref is already being built — fall back to dict
+            # Already in progress (true self-reference encountered via $ref)
             if refname in building:
                 logger.warning("Parsing input schema: Self-referential $ref '%s' detected, treating as dict", refname)
                 return dict  # type: ignore[return-value]
@@ -156,13 +232,7 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
             if not target:
                 msg = f"Definition '{refname}' not found"
                 raise ValueError(msg)
-            building.add(refname)
-            try:
-                cls = _build_model(refname, target)
-            finally:
-                building.discard(refname)
-            model_cache[refname] = cls
-            return cls
+            return _build_model(refname, target)
 
         # Named anonymous or inline: avoid clashes by name
         if name in model_cache:
@@ -178,7 +248,12 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
             reqs = {r for r in (subschema.get("required") or []) if isinstance(r, str)}
             fields: dict[str, Any] = {}
 
+            used_names: set[str] = set()
+            wire_names = set(props)
+            safe_names = {prop: _safe_field_name(prop, used_names, wire_names) for prop in props}
+            reserved_names = wire_names | used_names
             for prop_name, prop_schema in props.items():
+                safe_name = safe_names[prop_name]
                 py_type = parse_type(prop_schema)
                 is_required = prop_name in reqs
                 if not is_required:
@@ -190,11 +265,12 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
                 # Add alias for camelCase if field name is snake_case
                 field_kwargs = {"description": prop_schema.get("description")}
                 if "_" in prop_name:
-                    camel_case_name = _snake_to_camel(prop_name)
-                    if camel_case_name != prop_name:  # Only add alias if it's different
-                        field_kwargs["validation_alias"] = AliasChoices(prop_name, camel_case_name)
+                    field_kwargs["validation_alias"] = _alias_choices(safe_name, prop_name, reserved_names)
+                    # Emit the original wire name (including leading underscores)
+                    # on model_dump(by_alias=True), not the sanitized field name.
+                    field_kwargs["serialization_alias"] = prop_name
 
-                fields[prop_name] = (py_type, Field(default, **field_kwargs))
+                fields[safe_name] = (py_type, Field(default, **field_kwargs))
 
             # Preserve extras unless schema sets additionalProperties:false (#9881, #10975).
             extra_mode = "ignore" if subschema.get("additionalProperties") is False else "allow"
@@ -209,7 +285,12 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
     top_reqs = {r for r in (schema.get("required") or []) if isinstance(r, str)}
     top_fields: dict[str, Any] = {}
 
+    top_used_names: set[str] = set()
+    top_wire_names = set(top_props)
+    top_safe_names = {prop: _safe_field_name(prop, top_used_names, top_wire_names) for prop in top_props}
+    top_reserved_names = top_wire_names | top_used_names
     for fname, fdef in top_props.items():
+        safe_name = top_safe_names[fname]
         py_type = parse_type(fdef)
         if fname not in top_reqs:
             py_type = py_type | None
@@ -220,11 +301,10 @@ def create_input_schema_from_json_schema(schema: dict[str, Any]) -> type[BaseMod
         # Add alias for camelCase if field name is snake_case
         field_kwargs = {"description": fdef.get("description")}
         if "_" in fname:
-            camel_case_name = _snake_to_camel(fname)
-            if camel_case_name != fname:  # Only add alias if it's different
-                field_kwargs["validation_alias"] = AliasChoices(fname, camel_case_name)
+            field_kwargs["validation_alias"] = _alias_choices(safe_name, fname, top_reserved_names)
+            field_kwargs["serialization_alias"] = fname
 
-        top_fields[fname] = (py_type, Field(default, **field_kwargs))
+        top_fields[safe_name] = (py_type, Field(default, **field_kwargs))
 
     # Same JSON Schema rule applies at the root: preserve extras unless explicitly forbidden.
     top_extra_mode = "ignore" if schema.get("additionalProperties") is False else "allow"

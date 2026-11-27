@@ -1,12 +1,16 @@
 import { useState } from "react";
 import { useGetProviderAccounts } from "@/controllers/API/queries/deployment-provider-accounts/use-get-provider-accounts";
 import { usePostCreateSnapshot } from "@/controllers/API/queries/flow-version/use-post-create-snapshot";
+import { handleBlockedSave } from "@/hooks/flows/handle-blocked-save";
 import useSaveFlow from "@/hooks/flows/use-save-flow";
+import i18n from "@/i18n";
 import { useErrorAlert } from "@/pages/MainPage/pages/deploymentsPage/hooks/use-error-alert";
 import type {
   DeploymentProvider,
   ProviderAccount,
+  SelectedFlowVersion,
 } from "@/pages/MainPage/pages/deploymentsPage/types";
+import { getSelectedFlowVersionKey } from "@/pages/MainPage/pages/deploymentsPage/types";
 import useAlertStore from "@/stores/alertStore";
 import useFlowStore from "@/stores/flowStore";
 
@@ -17,7 +21,7 @@ export function usePrepareDeploy() {
   const [providers, setProviders] = useState<ProviderAccount[]>([]);
   const [pendingSnapshotVersionId, setPendingSnapshotVersionId] = useState("");
   const [initialVersionByFlow, setInitialVersionByFlow] = useState<
-    Map<string, { versionId: string; versionTag: string }>
+    Map<string, SelectedFlowVersion>
   >(new Map());
   const [stepperInitialProvider, setStepperInitialProvider] = useState<
     DeploymentProvider | undefined
@@ -26,7 +30,8 @@ export function usePrepareDeploy() {
     ProviderAccount | undefined
   >();
 
-  const currentFlowId = useFlowStore((state) => state.currentFlow?.id);
+  const currentFlow = useFlowStore((state) => state.currentFlow);
+  const currentFlowId = currentFlow?.id;
   const saveFlow = useSaveFlow();
   const { mutateAsync: createSnapshot } = usePostCreateSnapshot();
   const { refetch: fetchProviderAccounts } = useGetProviderAccounts(
@@ -39,14 +44,19 @@ export function usePrepareDeploy() {
   const handleDeploy = async () => {
     if (!currentFlowId) return;
     setIsPreparingDeploy(true);
+    setChoiceDialogOpen(false);
+    setDeployModalOpen(false);
+    setStepperInitialProvider(undefined);
+    setStepperInitialInstance(undefined);
     try {
       await saveFlow();
       const snapshot = await createSnapshot({ flowId: currentFlowId });
-      const versionMap = new Map<
-        string,
-        { versionId: string; versionTag: string }
-      >();
-      versionMap.set(currentFlowId, {
+      const key = getSelectedFlowVersionKey(currentFlowId, snapshot.id);
+      const versionMap = new Map<string, SelectedFlowVersion>();
+      versionMap.set(key, {
+        key,
+        flowId: currentFlowId,
+        flowName: currentFlow?.name,
         versionId: snapshot.id,
         versionTag: snapshot.version_tag,
       });
@@ -66,7 +76,11 @@ export function usePrepareDeploy() {
       }
     } catch (err: unknown) {
       setPendingSnapshotVersionId("");
-      showError("Failed to prepare deployment", err);
+      // A blocked save means the graph on screen is not the one on the server, so
+      // deploying it would ship a snapshot of a version nobody agreed on.
+      if (!handleBlockedSave(err)) {
+        showError(i18n.t("deployments.failedToPrepareDeployment"), err);
+      }
     } finally {
       setIsPreparingDeploy(false);
     }
@@ -87,7 +101,7 @@ export function usePrepareDeploy() {
     setProviders([]);
     setPendingSnapshotVersionId("");
     setSuccessData({
-      title: `Deployment "${deploymentName}" updated successfully`,
+      title: i18n.t("deployments.updatedDesc", { name: deploymentName }),
     });
   };
 
